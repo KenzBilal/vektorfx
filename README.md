@@ -1,49 +1,54 @@
-# VektorFX — Live MT5 Forex Chart Analyzer & Predictor
+# VektorFX — Read-Only MT5 Market Analysis Platform
 
-A clean, institutional-grade **signals-only** web application built exclusively for:
+A **signals-only, simulation-only** market analysis platform covering five USD-quoted instruments:
 **`AUDUSD` · `EURUSD` · `GBPUSD` · `NZDUSD` · `XAUUSD`**
 
-## Architecture
+No live order execution exists anywhere in the backend, frontend, or MT5 bridge.
 
-- **`backend/`** — FastAPI + WebSocket real-time hub + Technical/SMC engine + Hybrid ML Ensemble (`RandomForest` + `GradientBoosting` soft-voting) + Walk-Forward Backtester + SQLite Signal Journal & Alerts.
-- **`frontend/`** — React + TypeScript + Vite + Tailwind CSS v4 + TradingView `lightweight-charts` v5 (dark Obsidian & crisp Light themes).
-- **`mt5_bridge/`** — Read-only MetaTrader 5 connectors (never places trades):
-  - `VektorFX_Bridge.mq5` — Drag-and-drop MQL5 Expert Advisor streaming all 5 pairs over `WebRequest`.
-  - `mt5_windows_connector.py` — Windows Python connector using the official `MetaTrader5` SDK.
+## Key Guarantees
 
-## Quick Start
+- **Strict Data Mode Separation:** `MT5` (live broker bridge), `MARKET` (delayed third-party proxy — `GC=F` gold futures is explicitly flagged as *not* spot `XAUUSD`), `CSV` (validated MT5/OHLCV imports persisted in SQLite), and `DEMO` (explicitly labeled synthetic simulation). Live modes never silently fall back to synthetic `DEMO`.
+- **Prediction & Backtesting Integrity:** Indicator confluence is separated from trained ML probabilities. When history is short, flat, or single-class, ML reports `UNAVAILABLE` with no invented accuracy or probabilities. Walk-forward backtests use purged chronological splits, next-bar `open` entries, full round-trip spread/slippage/commission, gap-aware fills, and conservative SL-before-TP tie-breaking.
+- **Broker-Accurate Risk Sizing:** Floors down to `volume_step`, accounts for contract/tick size, FX conversion, spread, slippage, and commission, refuses trades when `volume_min` exceeds risk budget, and never generates a trade plan on `NEUTRAL` signals.
+- **Fail-Closed Security:** Non-loopback backend requests require `VEKTORFX_READ_TOKEN`, `VEKTORFX_ADMIN_TOKEN`, or `VEKTORFX_BRIDGE_KEY`. Secrets are masked in `GET /api/settings`, webhooks are SSRF-guarded to HTTPS allowlisted hosts, and CORS requires explicit origins.
+
+## Documentation
+
+- [Architecture](./docs/ARCHITECTURE.md)
+- [MT5 Bridge Contract (v2.00)](./docs/MT5_BRIDGE_CONTRACT.md)
+- [Deployment & Security](./docs/DEPLOYMENT.md)
+- [Migration & Integration Plan](./docs/MIGRATION_PLAN.md)
+- [Environment Template](./.env.example)
+
+## Local Development
 
 ### 1. Backend
 ```bash
 cd backend
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+source .venv/bin/activate
+pip install -r requirements.lock
+VEKTORFX_DEV_INSECURE=1 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Run tests:
+```bash
+cd backend
+.venv/bin/pytest -v
 ```
 
 ### 2. Frontend
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:5173`.
-
-## Connecting Live MetaTrader 5
-
-Because MetaTrader 5 and the official `MetaTrader5` Python package run natively on **Windows**, VektorFX uses a clean read-only bridge:
-
-1. Open the **MT5 Bridge** tab inside VektorFX.
-2. Switch Data Mode to **Live MetaTrader 5 Bridge**.
-3. Either:
-   - **Option A (Recommended):** Copy `mt5_bridge/VektorFX_Bridge.mq5` to `MQL5/Experts/`, compile in MetaEditor, whitelist your server URL under *Tools → Options → Expert Advisors → Allow WebRequest*, and attach to any single chart.
-   - **Option B:** On your Windows MT5 PC, run:
-     ```bash
-     pip install MetaTrader5 httpx
-     python mt5_bridge/mt5_windows_connector.py --url http://<YOUR-SERVER>:8000
-     ```
-4. You can also upload exported MT5 OHLCV CSV files directly in the **Backtest** tab.
+Verify lint, types, tests, and production build:
+```bash
+cd frontend
+npm run lint && npm run typecheck && npm test && npm run build
+```
 
 ## Disclaimer
-VektorFX is strictly an analytical and educational tool (**signals-only**, no automated trade execution). All predictions are probabilistic estimates and not financial advice.
+VektorFX is strictly an analytical and simulation tool (**read-only**, no automated trade execution). Synthetic demo metrics are not real-market evidence and outputs are not financial advice.

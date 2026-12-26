@@ -3,16 +3,15 @@
 Requirements (on Windows with MetaTrader 5 terminal installed):
     pip install MetaTrader5 httpx
 
-Usage (option A - reuse whichever account is already logged into MT5):
+Usage (read-only Investor password strongly recommended):
+    set VEKTORFX_BRIDGE_KEY=YOUR_STRONG_SECRET
     python mt5_windows_connector.py --url http://127.0.0.1:8000
 
-Usage (option B - explicitly log into a demo/investor account using env var for password):
+Optional explicit login via environment variables (never put passwords in scripts/git):
     set MT5_PASSWORD=YOUR_INVESTOR_PASSWORD
-    python mt5_windows_connector.py --url http://127.0.0.1:8000 --login 5060863702 --server MetaQuotes-Demo
+    python mt5_windows_connector.py --url http://127.0.0.1:8000 --login 123456 --server Broker-Demo
 
-Security note:
-    Prefer the read-only Investor password and keep MT5_PASSWORD out of git/scripts.
-    Never places or modifies trades: strictly streams quotes & OHLCV bars for the 5 tracked pairs.
+Strictly read-only: NEVER places, modifies, or closes orders.
 """
 
 from __future__ import annotations
@@ -29,10 +28,11 @@ try:
     import MetaTrader5 as mt5  # type: ignore
 except ImportError:
     print("ERROR: The official 'MetaTrader5' Python package is Windows-only.")
-    print("Install it on your Windows MT5 machine with: pip install MetaTrader5 httpx")
+    print("Install on Windows with: pip install MetaTrader5 httpx")
     sys.exit(1)
 
 BASE_PAIRS: List[str] = ["AUDUSD", "EURUSD", "GBPUSD", "NZDUSD", "XAUUSD"]
+DEFAULT_SUFFIXES: List[str] = ["", "m", ".m", ".r", ".a", "pro", ".pro", "#", ".i", "micro", "_i"]
 
 TF_MAP: Dict[str, int] = {
     "M5": mt5.TIMEFRAME_M5,
@@ -44,11 +44,25 @@ TF_MAP: Dict[str, int] = {
 
 
 def resolve_symbol(base: str, suffix: str) -> Optional[str]:
-    candidates = [f"{base}{suffix}"] if suffix else [base, f"{base}m", f"{base}.r", f"{base}.a", f"{base}pro", f"{base}#"]
+    candidates = [f"{base}{suffix}"] if suffix else [f"{base}{s}" for s in DEFAULT_SUFFIXES]
     for cand in candidates:
         if mt5.symbol_select(cand, True):
             return cand
     return None
+
+
+def estimate_utc_offset_sec(symbol_map: Dict[str, str], explicit_offset: Optional[int]) -> int:
+    if explicit_offset is not None:
+        return int(explicit_offset)
+    now_utc = time.time()
+    for mt5_sym in symbol_map.values():
+        tick = mt5.symbol_info_tick(mt5_sym)
+        if tick and tick.time:
+            diff = tick.time - now_utc
+            # Only trust live-ish ticks (within 15h) when inferring broker server UTC offset
+            if abs(diff) <= 15 * 3600:
+                return int(round(diff / 900.0) * 900)
+    return 0
 
 
 def push_bars(
@@ -57,8 +71,10 @@ def push_bars(
     headers: Dict[str, str],
     symbol_map: Dict[str, str],
     count: int,
-    meta: Dict[str, str],
-) -> None:
+    meta: Dict[str, object],
+    utc_offset: int,
+) -> bool:
+    ok_all = True
     for sym, mt5_sym in symbol_map.items():
         bars_sets = []
         for tf_name, tf_enum in TF_MAP.items():
@@ -76,17 +92,28 @@ def push_bars(
                 }
                 for r in rates
             ]
-            bars_sets.append({"symbol": sym, "timeframe": tf_name, "bars": bars})
+            bars_sets.append(
+                {
+                    "symbol": sym,
+                    "broker_symbol": mt5_sym,
+                    "timeframe": tf_name,
+                    "server_utc_offset_sec": utc_offset,
+                    "bars": bars,
+                }
+            )
         if bars_sets:
-            payload = {**meta, "bars_sets": bars_sets}
+            payload = {**meta, "server_utc_offset_sec": utc_offset, "bars_sets": bars_sets}
             try:
                 r = client.post(f"{url}/api/mt5/ingest", json=payload, headers=headers, timeout=15.0)
                 if r.status_code != 200:
+                    ok_all = False
                     print(f"[ERR] Bars push {sym}: HTTP {r.status_code} {r.text}")
                 else:
                     print(f"[SYNC] {sym} ({mt5_sym}): {len(bars_sets)} timeframes synced")
             except Exception as exc:
+                ok_all = False
                 print(f"[ERR] Bars push {sym}: {exc}")
+    return ok_all
 
 
 def push_ticks(
@@ -94,46 +121,63 @@ def push_ticks(
     url: str,
     headers: Dict[str, str],
     symbol_map: Dict[str, str],
-    meta: Dict[str, str],
-) -> None:
+    meta: Dict[str, object],
+    utc_offset: int,
+) -> bool:
     ticks = []
     for sym, mt5_sym in symbol_map.items():
         t = mt5.symbol_info_tick(mt5_sym)
-        if t is None:
+        if t is None or t.bid <= 0 or t.ask <= 0:
             continue
         ticks.append(
             {
                 "symbol": sym,
+                "broker_symbol": mt5_sym,
                 "bid": float(t.bid),
                 "ask": float(t.ask),
                 "time": int(t.time),
                 "volume": int(getattr(t, "volume", 1) or 1),
+                "server_utc_offset_sec": utc_offset,
             }
         )
-    if ticks:
-        payload = {**meta, "ticks": ticks}
-        try:
-            client.post(f"{url}/api/mt5/ingest", json=payload, headers=headers, timeout=5.0)
-        except Exception as exc:
-            print(f"[ERR] Tick push failed: {exc}")
+    if not ticks:
+        return True
+    payload = {**meta, "server_utc_offset_sec": utc_offset, "ticks": ticks}
+    try:
+        r = client.post(f"{url}/api/mt5/ingest", json=payload, headers=headers, timeout=5.0)
+        if r.status_code != 200:
+            print(f"[ERR] Tick push HTTP {r.status_code}: {r.text}")
+            return False
+        return True
+    except Exception as exc:
+        print(f"[ERR] Tick push failed: {exc}")
+        return False
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stream live MT5 quotes & bars to VektorFX")
+    parser = argparse.ArgumentParser(description="Stream live MT5 quotes & bars to VektorFX (read-only)")
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="VektorFX backend base URL")
     parser.add_argument("--suffix", default="", help="Optional broker symbol suffix (e.g. .m, pro)")
-    parser.add_argument("--api-key", default="", help="Optional X-API-Key configured in VektorFX Settings")
-    parser.add_argument("--login", type=int, default=int(os.environ.get("MT5_LOGIN", "0") or 0), help="Optional MT5 account login")
-    parser.add_argument("--server", default=os.environ.get("MT5_SERVER", ""), help="Optional MT5 broker server name")
-    parser.add_argument("--interval", type=float, default=1.5, help="Quote poll interval seconds")
-    parser.add_argument("--bars-interval", type=float, default=25.0, help="OHLCV bar sync interval seconds")
-    parser.add_argument("--count", type=int, default=280, help="Bars to send per timeframe")
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("VEKTORFX_BRIDGE_KEY", ""),
+        help="Bridge X-API-Key (defaults to VEKTORFX_BRIDGE_KEY env var)",
+    )
+    parser.add_argument("--login", type=int, default=int(os.environ.get("MT5_LOGIN", "0") or 0), help="Optional MT5 login")
+    parser.add_argument("--server", default=os.environ.get("MT5_SERVER", ""), help="Optional MT5 server name")
+    parser.add_argument("--utc-offset", type=int, default=None, help="Broker server UTC offset in seconds (e.g. 7200 for UTC+2)")
+    parser.add_argument("--interval", type=float, default=2.0, help="Quote poll interval seconds")
+    parser.add_argument("--bars-interval", type=float, default=30.0, help="OHLCV bar sync interval seconds")
+    parser.add_argument("--count", type=int, default=350, help="Bars per timeframe (>=260 recommended)")
     args = parser.parse_args()
 
     url = args.url.rstrip("/")
     headers = {"Content-Type": "application/json"}
     if args.api_key:
         headers["X-API-Key"] = args.api_key
+    elif not ("127.0.0.1" in url or "localhost" in url):
+        print("ERROR: --api-key (or VEKTORFX_BRIDGE_KEY) is required when streaming to a non-local backend.")
+        sys.exit(1)
 
     password = os.environ.get("MT5_PASSWORD", "")
     init_kwargs: Dict[str, object] = {}
@@ -142,7 +186,6 @@ def main() -> None:
 
     if not mt5.initialize(**init_kwargs):
         print(f"ERROR: mt5.initialize() failed: {mt5.last_error()}")
-        print("Make sure MetaTrader 5 terminal is installed and open on this Windows machine.")
         sys.exit(1)
 
     if args.login and args.server and password and not mt5.login(args.login, password=password, server=args.server):
@@ -151,7 +194,7 @@ def main() -> None:
         sys.exit(1)
 
     acct = mt5.account_info()
-    meta = {
+    meta: Dict[str, object] = {
         "client": "PYTHON_MT5",
         "broker": acct.company if acct else "",
         "account": str(acct.login) if acct else "",
@@ -170,26 +213,32 @@ def main() -> None:
         mt5.shutdown()
         sys.exit(1)
 
+    utc_offset = estimate_utc_offset_sec(symbol_map, args.utc_offset)
     print(
         f"Connected to MT5 ({meta['broker']} / {meta['account']}). "
-        f"Streaming {symbol_map} -> {url} (read-only)..."
+        f"Mapped {symbol_map} (UTC offset={utc_offset}s) -> {url} (read-only)..."
     )
 
     last_bar_sync = 0.0
+    fail_streak = 0
     try:
         with httpx.Client() as client:
-            # Automatically switch backend to MT5 mode if open
-            try:
-                client.post(f"{url}/api/settings", json={"data_mode": "MT5"}, headers=headers, timeout=5.0)
-            except Exception:
-                pass
             while True:
                 now = time.time()
+                ok = True
                 if now - last_bar_sync >= args.bars_interval:
-                    push_bars(client, url, headers, symbol_map, args.count, meta)
-                    last_bar_sync = now
-                push_ticks(client, url, headers, symbol_map, meta)
-                time.sleep(args.interval)
+                    ok = push_bars(client, url, headers, symbol_map, args.count, meta, utc_offset) and ok
+                    if ok:
+                        last_bar_sync = now
+                ok = push_ticks(client, url, headers, symbol_map, meta, utc_offset) and ok
+                if ok:
+                    fail_streak = 0
+                    time.sleep(args.interval)
+                else:
+                    fail_streak = min(fail_streak + 1, 6)
+                    backoff = min(30.0, args.interval * (2 ** fail_streak))
+                    print(f"[RETRY] Backing off {backoff:.1f}s (streak={fail_streak})")
+                    time.sleep(backoff)
     except KeyboardInterrupt:
         print("\nStopped VektorFX MT5 bridge.")
     finally:

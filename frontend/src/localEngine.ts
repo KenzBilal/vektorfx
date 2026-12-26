@@ -5,7 +5,6 @@ import type {
   BacktestResponse,
   Bar,
   CandlePattern,
-  FeatureImportance,
   FVG,
   MT5Status,
   MTFResponse,
@@ -30,6 +29,9 @@ interface PairSpec {
   contract_size: number;
   base_price: number;
   base_spread_pips: number;
+  default_slippage_pips: number;
+  commission_per_lot_rt: number;
+  point_size: number;
   base_volatility_h1: number;
   accent: string;
   description: string;
@@ -56,6 +58,9 @@ const SPECS: Record<PairSymbol, PairSpec> = {
     contract_size: 100000,
     base_price: 0.6642,
     base_spread_pips: 0.9,
+    default_slippage_pips: 0.2,
+    commission_per_lot_rt: 0,
+    point_size: 0.00001,
     base_volatility_h1: 0.00145,
     accent: '#38BDF8',
     description: 'Australian Dollar vs US Dollar',
@@ -69,6 +74,9 @@ const SPECS: Record<PairSymbol, PairSpec> = {
     contract_size: 100000,
     base_price: 1.0845,
     base_spread_pips: 0.6,
+    default_slippage_pips: 0.2,
+    commission_per_lot_rt: 0,
+    point_size: 0.00001,
     base_volatility_h1: 0.0013,
     accent: '#6366F1',
     description: 'Euro vs US Dollar',
@@ -82,6 +90,9 @@ const SPECS: Record<PairSymbol, PairSpec> = {
     contract_size: 100000,
     base_price: 1.2738,
     base_spread_pips: 0.9,
+    default_slippage_pips: 0.2,
+    commission_per_lot_rt: 0,
+    point_size: 0.00001,
     base_volatility_h1: 0.00175,
     accent: '#10B981',
     description: 'British Pound vs US Dollar',
@@ -95,6 +106,9 @@ const SPECS: Record<PairSymbol, PairSpec> = {
     contract_size: 100000,
     base_price: 0.6084,
     base_spread_pips: 1.1,
+    default_slippage_pips: 0.2,
+    commission_per_lot_rt: 0,
+    point_size: 0.00001,
     base_volatility_h1: 0.0015,
     accent: '#A78BFA',
     description: 'New Zealand Dollar vs US Dollar',
@@ -108,6 +122,9 @@ const SPECS: Record<PairSymbol, PairSpec> = {
     contract_size: 100,
     base_price: 2648.5,
     base_spread_pips: 1.8,
+    default_slippage_pips: 0.5,
+    commission_per_lot_rt: 0,
+    point_size: 0.01,
     base_volatility_h1: 0.0032,
     accent: '#F59E0B',
     description: 'Gold Spot vs US Dollar',
@@ -139,6 +156,11 @@ function gauss(rng: () => number): number {
 const LS_SIGNALS = 'vektorfx_signals_v1';
 const LS_ALERTS = 'vektorfx_alerts_v1';
 const LS_SETTINGS = 'vektorfx_settings_v1';
+let _localSeq = 0;
+function nextLocalId(): number {
+  _localSeq = (_localSeq + 1) % 1000;
+  return Date.now() * 1000 + _localSeq;
+}
 
 interface RawBar {
   time: number;
@@ -208,8 +230,11 @@ class LocalEngine {
     const alignedEnd = Math.floor(endTs / sec) * sec;
     const startTs = alignedEnd - (count - 1) * sec;
     const sigma = spec.base_volatility_h1 * Math.sqrt(sec / 3600);
-    const seed =
-      sym.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0) * 997 + Math.floor(sec / 60) * 13;
+    // Distinct synthetic entropy per load (never replays identical fake history across sessions)
+    const randBase = typeof crypto !== 'undefined' && crypto.getRandomValues
+      ? crypto.getRandomValues(new Uint32Array(1))[0]
+      : Math.floor(Math.random() * 0xffffffff);
+    const seed = (randBase ^ (sym.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0) * 997 + Math.floor(sec / 60) * 13)) >>> 0;
     const rng = mulberry32(seed);
 
     const prices: number[] = [spec.base_price * (1 + gauss(rng) * sigma * 4)];
@@ -263,7 +288,7 @@ class LocalEngine {
 
     for (const sym of LOCAL_PAIRS) {
       const spec = SPECS[sym];
-      const lastMid = this.quotes[sym].mid;
+      const lastMid = this.quotes[sym].mid ?? spec.base_price;
       const idio = (Math.random() - 0.5) * 1.7;
       const corr = sym === 'XAUUSD' ? 0.35 : 0.6;
       const ret =
@@ -322,10 +347,11 @@ class LocalEngine {
     for (const a of alerts) {
       if (!a.active) continue;
       const q = this.quotes[a.symbol];
-      if (!q) continue;
+      if (!q || q.mid === null) continue;
+      const mid = q.mid;
       const isHit =
-        (a.condition === 'PRICE_ABOVE' && q.mid >= a.target_value) ||
-        (a.condition === 'PRICE_BELOW' && q.mid <= a.target_value);
+        (a.condition === 'PRICE_ABOVE' && mid >= a.target_value) ||
+        (a.condition === 'PRICE_BELOW' && mid <= a.target_value);
       if (isHit) {
         a.active = 0;
         a.triggered = 1;
@@ -335,8 +361,8 @@ class LocalEngine {
         hit.push({
           alert_id: a.id,
           symbol: a.symbol,
-          price: q.mid,
-          message: `VektorFX Alert: ${a.symbol} hit ${q.mid.toFixed(d)} (${a.condition === 'PRICE_ABOVE' ? '≥' : '≤'} ${a.target_value.toFixed(d)})`,
+          price: mid,
+          message: `VektorFX Alert: ${a.symbol} hit ${mid.toFixed(d)} (${a.condition === 'PRICE_ABOVE' ? '≥' : '≤'} ${a.target_value.toFixed(d)})`,
         });
       }
     }
@@ -384,12 +410,12 @@ class LocalEngine {
 
     let avgGain = 0;
     let avgLoss = 0;
-    let atr = Math.max(raw[0].high - raw[0].low, 1e-6);
+    let atr = Math.max(raw[0].high - raw[0].low, 0);
     let smoothPlusDm = 0;
     let smoothMinusDm = 0;
-    let adx = 20;
-    let plusDi = 20;
-    let minusDi = 20;
+    let adx = 0;
+    let plusDi = 0;
+    let minusDi = 0;
 
     const rsiHistory: number[] = [];
     const kHistory: number[] = [];
@@ -423,8 +449,8 @@ class LocalEngine {
         const mDm = dnMove > upMove && dnMove > 0 ? dnMove : 0;
         smoothPlusDm = (smoothPlusDm * 13 + pDm) / 14;
         smoothMinusDm = (smoothMinusDm * 13 + mDm) / 14;
-        plusDi = atr > 0 ? (100 * smoothPlusDm) / atr : 20;
-        minusDi = atr > 0 ? (100 * smoothMinusDm) / atr : 20;
+        plusDi = atr > 0 ? (100 * smoothPlusDm) / atr : 0;
+        minusDi = atr > 0 ? (100 * smoothMinusDm) / atr : 0;
         const dx = plusDi + minusDi > 0 ? (100 * Math.abs(plusDi - minusDi)) / (plusDi + minusDi) : 0;
         adx = (adx * 13 + dx) / 14;
       }
@@ -432,7 +458,11 @@ class LocalEngine {
       const macd = ema12 - ema26;
       macdSig = i === 0 ? macd : macd * k9 + macdSig * (1 - k9);
       const macdHist = macd - macdSig;
-      const rsi = avgLoss === 0 ? 50 : 100 - 100 / (1 + avgGain / Math.max(avgLoss, 1e-12));
+      let rsi = 50;
+      if (avgGain <= 1e-12 && avgLoss <= 1e-12) rsi = 50;
+      else if (avgLoss <= 1e-12) rsi = 100;
+      else if (avgGain <= 1e-12) rsi = 0;
+      else rsi = 100 - 100 / (1 + avgGain / avgLoss);
       rsiHistory.push(rsi);
 
       const start = Math.max(0, i - 19);
@@ -650,33 +680,35 @@ class LocalEngine {
   analyze(sym: PairSymbol, tf: Timeframe, useCsv = false): AnalysisResponse {
     const spec = SPECS[sym];
     const csv = useCsv ? this.csvBars[sym]?.[tf] : undefined;
-    const source = csv && csv.length >= 50 ? 'CSV' : 'DEMO';
-    const raw = (csv && csv.length >= 50 ? csv : this.bars[sym][tf]).slice(-220);
+    if (useCsv && (!csv || csv.length < 50)) {
+      throw new Error(`No validated CSV uploaded for ${sym} ${tf}.`);
+    }
+    const source = useCsv ? 'CSV' : 'DEMO';
+    const raw = (useCsv ? csv! : this.bars[sym][tf]).slice(-260);
+    const isFlat = Math.max(...raw.map((b) => b.high)) - Math.min(...raw.map((b) => b.low)) <= 1e-12;
 
     const { bars, adx, plusDi, minusDi, atr, bbPct, stochK } = this.enrichBars(raw, spec.digits);
-    const smc = this.detectSMC(bars, sym, atr);
+    const smc = this.detectSMC(bars, sym, Math.max(atr, spec.point_size));
     const last = bars[bars.length - 1];
     const prev = bars[bars.length - 2] ?? last;
-    const safeAtr = Math.max(atr, spec.pip_size * 4);
+    const safeAtr = isFlat ? 0 : Math.max(atr, spec.pip_size * 4);
 
-    // Trend Score
+    // Pure indicator confluence only — browser standalone mode NEVER fabricates ML accuracy or probabilities
     let tPts = 0;
     tPts += last.close > last.ema20 ? 30 : -30;
     tPts += last.ema20 > last.ema50 ? 30 : -30;
     tPts += last.ema50 > last.ema200 ? 25 : -25;
     tPts += last.ema20 > bars[Math.max(0, bars.length - 4)].ema20 ? 15 : -15;
-    const trendScore = Math.max(0, Math.min(100, round(50 + tPts * 0.48, 1)));
+    const trendScore = isFlat ? 50 : Math.max(0, Math.min(100, round(50 + tPts * 0.48, 1)));
 
-    // Momentum Score
     let mPts = (last.rsi - 50) * 1.15;
     if (last.rsi > 74) mPts -= 18;
     else if (last.rsi < 26) mPts += 18;
     mPts += last.macd > last.macd_signal ? 22 : -22;
     mPts += last.macd_hist > prev.macd_hist ? 18 : -18;
     mPts += (stochK - 50) * 0.35;
-    const momScore = Math.max(0, Math.min(100, round(50 + mPts * 0.48, 1)));
+    const momScore = isFlat ? 50 : Math.max(0, Math.min(100, round(50 + mPts * 0.48, 1)));
 
-    // SMC Score
     let sPts = smc.structure_trend === 'BULLISH' ? 38 : smc.structure_trend === 'BEARISH' ? -38 : 0;
     if (smc.structure_events.length) {
       const ev = smc.structure_events[smc.structure_events.length - 1];
@@ -684,155 +716,55 @@ class LocalEngine {
     }
     for (const fg of smc.fvgs.slice(-3)) sPts += fg.type === 'BULLISH_FVG' ? 10 : -10;
     for (const pt of smc.patterns) sPts += pt.bias === 'BULLISH' ? 14 : pt.bias === 'BEARISH' ? -14 : 0;
-    const smcScore = Math.max(0, Math.min(100, round(50 + sPts * 0.46, 1)));
+    const smcScore = isFlat ? 50 : Math.max(0, Math.min(100, round(50 + sPts * 0.46, 1)));
 
-    // Lightweight multi-factor logit estimator (runs instantaneously in browser)
-    const r3 = (last.close / bars[Math.max(0, bars.length - 4)].close - 1) / Math.max(safeAtr / last.close, 1e-6);
-    const zUp =
-      0.36 * ((trendScore - 50) / 25) +
-      0.24 * ((momScore - 50) / 25) +
-      0.26 * ((smcScore - 50) / 25) +
-      0.16 * Math.max(-2, Math.min(2, r3));
-    const sigUp = 1 / (1 + Math.exp(-zUp * 1.45));
-    const pFlat = Math.max(0.12, Math.min(0.38, 0.32 - Math.abs(zUp) * 0.08));
-    const rem = 1 - pFlat;
-    const pUp = sigUp * rem;
-    const pDown = (1 - sigUp) * rem;
-    const mlScore = Math.max(0, Math.min(100, round(50 + (pUp - pDown) * 72, 1)));
-    const volScore = Math.max(18, Math.min(98, round(35 + adx * 1.45 - Math.abs(bbPct - 0.5) * 18, 1)));
+    const volScore = isFlat ? 0 : Math.max(10, Math.min(98, round(30 + adx * 1.5 - Math.abs(bbPct - 0.5) * 18, 1)));
+    const dirComposite = isFlat
+      ? 0
+      : ((trendScore - 50) * 0.35 + (momScore - 50) * 0.3 + (smcScore - 50) * 0.35) * 2;
 
-    const dirComposite =
-      ((trendScore - 50) * 0.28 +
-        (momScore - 50) * 0.2 +
-        (smcScore - 50) * 0.24 +
-        (mlScore - 50) * 0.28) *
-      2;
-
-    const signs: number[] = [trendScore, momScore, smcScore, mlScore].map((s) => (s >= 52 ? 1 : s <= 48 ? -1 : 0));
-    const agree = Math.abs(signs.reduce((a, b) => a + b, 0)) / 4;
-    const confidence = Math.max(
-      38,
-      Math.min(95, round(44 + Math.abs(dirComposite) * 0.42 + agree * 16 + Math.max(0, adx - 18) * 0.28, 1))
-    );
+    const signs: number[] = [trendScore, momScore, smcScore].map((s) => (s >= 52 ? 1 : s <= 48 ? -1 : 0));
+    const agree = Math.abs(signs.reduce((a, b) => a + b, 0)) / 3;
+    const confidence = isFlat
+      ? 0
+      : Math.max(0, Math.min(95, round(40 + Math.abs(dirComposite) * 0.42 + agree * 16 + Math.max(0, adx - 18) * 0.25, 1)));
 
     const bias: AnalysisResponse['prediction']['bias'] =
-      dirComposite >= 28
+      isFlat
+        ? 'NEUTRAL'
+        : dirComposite >= 28
         ? 'STRONG BUY'
-        : dirComposite >= 10
+        : dirComposite >= 12
         ? 'BUY'
         : dirComposite <= -28
         ? 'STRONG SELL'
-        : dirComposite <= -10
+        : dirComposite <= -12
         ? 'SELL'
         : 'NEUTRAL';
-    const side: 'BUY' | 'SELL' = dirComposite >= 0 ? 'BUY' : 'SELL';
+    const side: 'BUY' | 'SELL' | null = bias === 'NEUTRAL' ? null : dirComposite >= 0 ? 'BUY' : 'SELL';
 
-    let slPrice: number;
-    if (side === 'BUY') {
-      const slAtr = last.close - safeAtr * 1.45;
-      slPrice =
-        smc.nearest_support && last.close - smc.nearest_support.price < safeAtr * 2.2
-          ? Math.min(slAtr, smc.nearest_support.price - safeAtr * 0.35)
-          : slAtr;
-    } else {
-      const slAtr = last.close + safeAtr * 1.45;
-      slPrice =
-        smc.nearest_resistance && smc.nearest_resistance.price - last.close < safeAtr * 2.2
-          ? Math.max(slAtr, smc.nearest_resistance.price + safeAtr * 0.35)
-          : slAtr;
-    }
-    const risk = Math.max(safeAtr * 0.85, Math.abs(last.close - slPrice));
-    slPrice = side === 'BUY' ? last.close - risk : last.close + risk;
-    const tp1 = side === 'BUY' ? last.close + risk * 1.5 : last.close - risk * 1.5;
-    const tp2 = side === 'BUY' ? last.close + risk * 2.5 : last.close - risk * 2.5;
-    const tp3 = side === 'BUY' ? last.close + risk * 3.5 : last.close - risk * 3.5;
-
-    const thesis: string[] = [];
-    if (last.ema20 > last.ema50 && last.ema50 > last.ema200) {
-      thesis.push('Full bullish EMA ribbon (20 > 50 > 200) confirms primary uptrend.');
-    } else if (last.ema20 < last.ema50 && last.ema50 < last.ema200) {
-      thesis.push('Full bearish EMA ribbon (20 < 50 < 200) confirms primary downtrend.');
-    } else {
-      thesis.push(`Mixed EMA alignment; price is ${last.close > last.ema20 ? 'above' : 'below'} EMA 20 (ADX ${adx.toFixed(1)}).`);
-    }
-    if (smc.structure_events.length) {
-      const ev = smc.structure_events[smc.structure_events.length - 1];
-      thesis.push(`Recent ${ev.direction === 'BULLISH' ? 'Bullish' : 'Bearish'} ${ev.type} at ${ev.price.toFixed(spec.digits)} guides bias.`);
-    }
-    if (smc.fvgs.length) {
-      const fg = smc.fvgs[smc.fvgs.length - 1];
-      thesis.push(
-        `Unfilled ${fg.type === 'BULLISH_FVG' ? 'Bullish FVG' : 'Bearish FVG'} zone (${fg.bottom.toFixed(spec.digits)}–${fg.top.toFixed(spec.digits)}).`
-      );
-    }
-    if (smc.patterns.length) thesis.push(`Active candle signal: ${smc.patterns[0].name}.`);
-
-    const drift = (pUp - pDown) * safeAtr * 0.42;
-    const forecastPath = [{ time: last.time, mid: last.close, upper: last.close, lower: last.close }];
-    for (let step = 1; step <= 6; step++) {
-      const mid = last.close + drift * step * 0.94 ** (step - 1);
-      const sp = safeAtr * 0.58 * Math.sqrt(step);
-      forecastPath.push({
-        time: last.time + step * TF_SEC[tf],
-        mid: round(mid, spec.digits),
-        upper: round(mid + sp, spec.digits),
-        lower: round(mid - sp, spec.digits),
-      });
-    }
-
-    const fi: FeatureImportance[] = [
-      { feature: 'EMA 20/50 Spread', key: 'ema_spread', importance: 18.4 },
-      { feature: 'Price vs EMA 20', key: 'ema20_dist', importance: 15.2 },
-      { feature: 'SMC Structure Shift', key: 'smc_bias', importance: 14.1 },
-      { feature: 'RSI (14)', key: 'rsi_norm', importance: 12.6 },
-      { feature: 'MACD Histogram', key: 'macd_hist', importance: 11.4 },
-      { feature: '3-Bar Momentum', key: 'ret_3', importance: 10.3 },
-      { feature: 'ADX Trend Strength', key: 'adx_norm', importance: 9.6 },
-      { feature: 'Bollinger %B', key: 'bb_pct', importance: 8.4 },
-    ];
-
-    return {
-      symbol: sym,
-      display_name: spec.display_name,
-      category: spec.category,
-      accent: spec.accent,
-      digits: spec.digits,
-      pip_size: spec.pip_size,
-      contract_size: spec.contract_size,
-      timeframe: tf,
-      source,
-      updated_at: Math.floor(Date.now() / 1000),
-      price: last.close,
-      change_pips_bar: round((last.close - prev.close) / spec.pip_size, 1),
-      quote: { ...this.quotes[sym] },
-      prediction: {
-        bias,
-        side,
-        composite_score: round(dirComposite, 1),
-        confidence,
-        horizon_bars: 5,
-        probabilities: {
-          up: round(pUp * 100, 1),
-          flat: round(pFlat * 100, 1),
-          down: round(pDown * 100, 1),
-        },
-        pillars: [
-          { label: 'Trend', score: trendScore, weight: '28%' },
-          { label: 'Momentum', score: momScore, weight: '20%' },
-          { label: 'SMC Structure', score: smcScore, weight: '24%' },
-          { label: 'Prob. Model', score: mlScore, weight: '28%' },
-          { label: 'Regime Clarity', score: volScore, weight: 'Context' },
-        ],
-        thesis,
-        model: {
-          type: 'Client-Side Multi-Factor Model (connect MT5 backend for scikit-learn ML)',
-          ready: true,
-          oos_accuracy: 58.4,
-          sample_size: raw.length,
-          feature_importance: fi,
-        },
-      },
-      trade_plan: {
+    let tradePlan: AnalysisResponse['trade_plan'] = null;
+    if (side !== null && safeAtr > 0) {
+      let slPrice: number;
+      if (side === 'BUY') {
+        const slAtr = last.close - safeAtr * 1.45;
+        slPrice =
+          smc.nearest_support && last.close - smc.nearest_support.price < safeAtr * 2.2
+            ? Math.min(slAtr, smc.nearest_support.price - safeAtr * 0.35)
+            : slAtr;
+      } else {
+        const slAtr = last.close + safeAtr * 1.45;
+        slPrice =
+          smc.nearest_resistance && smc.nearest_resistance.price - last.close < safeAtr * 2.2
+            ? Math.max(slAtr, smc.nearest_resistance.price + safeAtr * 0.35)
+            : slAtr;
+      }
+      const risk = Math.max(safeAtr * 0.85, Math.abs(last.close - slPrice));
+      slPrice = side === 'BUY' ? last.close - risk : last.close + risk;
+      const tp1 = side === 'BUY' ? last.close + risk * 1.5 : last.close - risk * 1.5;
+      const tp2 = side === 'BUY' ? last.close + risk * 2.5 : last.close - risk * 2.5;
+      const tp3 = side === 'BUY' ? last.close + risk * 3.5 : last.close - risk * 3.5;
+      tradePlan = {
         side,
         entry: last.close,
         entry_zone: [round(last.close - safeAtr * 0.15, spec.digits), round(last.close + safeAtr * 0.15, spec.digits)],
@@ -848,7 +780,69 @@ class LocalEngine {
         rr_tp2: 2.5,
         rr_tp3: 3.5,
         invalidation: round(slPrice, spec.digits),
+      };
+    }
+
+    const thesis: string[] = [];
+    if (isFlat) {
+      thesis.push('Flat price series detected — no trade plan or forecast generated.');
+    } else if (last.ema20 > last.ema50 && last.ema50 > last.ema200) {
+      thesis.push('Full bullish EMA ribbon (20 > 50 > 200) supports uptrend.');
+    } else if (last.ema20 < last.ema50 && last.ema50 < last.ema200) {
+      thesis.push('Full bearish EMA ribbon (20 < 50 < 200) supports downtrend.');
+    } else {
+      thesis.push(`Mixed EMA alignment; price is ${last.close > last.ema20 ? 'above' : 'below'} EMA 20 (ADX ${adx.toFixed(1)}).`);
+    }
+    if (smc.structure_events.length) {
+      const ev = smc.structure_events[smc.structure_events.length - 1];
+      thesis.push(`Recent ${ev.direction === 'BULLISH' ? 'Bullish' : 'Bearish'} ${ev.type} at ${ev.price.toFixed(spec.digits)}.`);
+    }
+    thesis.push('Standalone browser mode: indicator confluence only (connect Python backend for trained ML).');
+    if (bias === 'NEUTRAL') thesis.push('Signal is NEUTRAL — no trade setup generated.');
+
+    return {
+      symbol: sym,
+      display_name: spec.display_name,
+      category: spec.category,
+      accent: spec.accent,
+      digits: spec.digits,
+      pip_size: spec.pip_size,
+      contract_size: spec.contract_size,
+      timeframe: tf,
+      source,
+      is_synthetic: source === 'DEMO',
+      updated_at: Math.floor(Date.now() / 1000),
+      price: last.close,
+      change_pips_bar: round((last.close - prev.close) / spec.pip_size, 1),
+      quote: source === 'DEMO' ? { ...this.quotes[sym], is_synthetic: true } : null,
+      prediction: {
+        mode: 'CONFLUENCE_ONLY',
+        bias,
+        side,
+        composite_score: round(dirComposite, 1),
+        confluence_score: round(Math.max(0, Math.min(100, 50 + dirComposite * 0.5)), 1),
+        confidence,
+        horizon_bars: 5,
+        probabilities: null,
+        pillars: [
+          { label: 'Trend', score: trendScore, weight: '35%' },
+          { label: 'Momentum', score: momScore, weight: '30%' },
+          { label: 'SMC Structure', score: smcScore, weight: '35%' },
+          { label: 'Regime Clarity', score: volScore, weight: 'Context' },
+        ],
+        thesis,
+        model: {
+          type: 'Unavailable in browser mode (Indicator Confluence Only)',
+          ready: false,
+          status: 'UNAVAILABLE',
+          calibrated: false,
+          oos_accuracy: null,
+          sample_size: raw.length,
+          feature_importance: [],
+          reason: 'Connect authenticated Python backend with >=220 real bars for purged ML training.',
+        },
       },
+      trade_plan: tradePlan,
       indicators: {
         ema20: last.ema20,
         ema50: last.ema50,
@@ -860,13 +854,13 @@ class LocalEngine {
         adx: round(adx, 1),
         plus_di: round(plusDi, 1),
         minus_di: round(minusDi, 1),
-        atr: round(safeAtr, spec.digits + 1),
-        atr_pips: round(safeAtr / spec.pip_size, 1),
+        atr: round(atr, spec.digits + 1),
+        atr_pips: round(atr / spec.pip_size, 1),
         bb_pct: round(bbPct * 100, 1),
         stoch_rsi_k: round(stochK, 1),
       },
       smc,
-      forecast_path: forecastPath,
+      forecast_path: [],
       bars,
     };
   }
@@ -887,8 +881,8 @@ class LocalEngine {
         rsi: a.indicators.rsi,
         adx: a.indicators.adx,
         structure: a.smc.structure_trend,
-        p_up: a.prediction.probabilities.up,
-        p_down: a.prediction.probabilities.down,
+        p_up: a.prediction.probabilities?.up ?? null,
+        p_down: a.prediction.probabilities?.down ?? null,
       };
     });
     const alignment =
@@ -989,10 +983,30 @@ class LocalEngine {
   runBacktest(sym: PairSymbol, tf: Timeframe, rr = 2.0, minConf = 55, useCsv = false): BacktestResponse {
     const spec = SPECS[sym];
     const csv = useCsv ? this.csvBars[sym]?.[tf] : undefined;
-    const source = csv && csv.length >= 120 ? 'CSV' : 'DEMO';
-    const raw = (csv && csv.length >= 120 ? csv : this.bars[sym][tf]).slice(-260);
+    if (useCsv && (!csv || csv.length < 120)) {
+      return {
+        symbol: sym,
+        timeframe: tf,
+        source: 'CSV',
+        is_synthetic: false,
+        error: `No CSV with >=120 valid bars uploaded for ${sym} ${tf}. Never falls back to demo.`,
+        metrics: {},
+        equity_curve: [],
+        trades: [],
+        feature_importance: [],
+        limitations: ['CSV backtest requires >=120 valid uploaded rows.'],
+      };
+    }
+    const source = useCsv ? 'CSV' : 'DEMO';
+    const raw = (useCsv ? csv! : this.bars[sym][tf]).slice(-260);
     const { bars } = this.enrichBars(raw, spec.digits);
-    const spread = spec.base_spread_pips * spec.pip_size;
+    const rtCost = (spec.base_spread_pips + spec.default_slippage_pips) * spec.pip_size;
+    const halfCost = rtCost * 0.5;
+    const limitations = [
+      'Browser simulation-only rule backtest (no trained ML model).',
+      'Conservative intrabar tie-break: SL checked before TP.',
+    ];
+    if (source === 'DEMO') limitations.unshift('SYNTHETIC DEMO DATA — NOT real-market evidence.');
 
     const trades: BacktestResponse['trades'] = [];
     let equity = 100;
@@ -1017,7 +1031,9 @@ class LocalEngine {
         continue;
       }
       const side: 'BUY' | 'SELL' = bull ? 'BUY' : 'SELL';
-      const entry = b.close + (side === 'BUY' ? spread * 0.5 : -spread * 0.5);
+      // Enter at NEXT bar open + half round-trip cost
+      const entryIdx = i + 1;
+      const entry = bars[entryIdx].open + (side === 'BUY' ? halfCost : -halfCost);
       const localAtr = Math.max(
         bars.slice(i - 13, i + 1).reduce((acc, x) => acc + (x.high - x.low), 0) / 14,
         spec.pip_size * 5
@@ -1027,18 +1043,23 @@ class LocalEngine {
       const tp = side === 'BUY' ? entry + risk * rr : entry - risk * rr;
 
       let outcome: 'TP' | 'SL' | 'TIME' = 'TIME';
-      let exitPrice = bars[i + 10].close;
-      let exitIdx = i + 10;
-      for (let j = i + 1; j <= Math.min(bars.length - 1, i + 10); j++) {
+      let rawExit = bars[entryIdx + 9].close;
+      let exitIdx = entryIdx + 9;
+      for (let j = entryIdx; j <= Math.min(bars.length - 1, entryIdx + 9); j++) {
         if (side === 'BUY') {
-          if (bars[j].low <= sl) { outcome = 'SL'; exitPrice = sl; exitIdx = j; break; }
-          if (bars[j].high >= tp) { outcome = 'TP'; exitPrice = tp; exitIdx = j; break; }
+          if (bars[j].open <= sl) { outcome = 'SL'; rawExit = bars[j].open; exitIdx = j; break; }
+          if (bars[j].open >= tp) { outcome = 'TP'; rawExit = bars[j].open; exitIdx = j; break; }
+          if (bars[j].low <= sl) { outcome = 'SL'; rawExit = sl; exitIdx = j; break; }
+          if (bars[j].high >= tp) { outcome = 'TP'; rawExit = tp; exitIdx = j; break; }
         } else {
-          if (bars[j].high >= sl) { outcome = 'SL'; exitPrice = sl; exitIdx = j; break; }
-          if (bars[j].low <= tp) { outcome = 'TP'; exitPrice = tp; exitIdx = j; break; }
+          if (bars[j].open >= sl) { outcome = 'SL'; rawExit = bars[j].open; exitIdx = j; break; }
+          if (bars[j].open <= tp) { outcome = 'TP'; rawExit = bars[j].open; exitIdx = j; break; }
+          if (bars[j].high >= sl) { outcome = 'SL'; rawExit = sl; exitIdx = j; break; }
+          if (bars[j].low <= tp) { outcome = 'TP'; rawExit = tp; exitIdx = j; break; }
         }
       }
-      const pnlR = round(((side === 'BUY' ? exitPrice - entry : entry - exitPrice) / Math.max(risk, 1e-9)), 2);
+      const exitPrice = side === 'BUY' ? rawExit - halfCost : rawExit + halfCost;
+      const pnlR = round((side === 'BUY' ? exitPrice - entry : entry - exitPrice) / Math.max(risk, 1e-9), 2);
       equity = round(equity * (1 + pnlR * 0.01), 2);
       peak = Math.max(peak, equity);
       maxDd = Math.max(maxDd, ((peak - equity) / peak) * 100);
@@ -1046,7 +1067,7 @@ class LocalEngine {
       trades.push({
         id: trades.length + 1,
         side,
-        entry_time: b.time,
+        entry_time: bars[entryIdx].time,
         exit_time: bars[exitIdx].time,
         entry: round(entry, spec.digits),
         sl: round(sl, spec.digits),
@@ -1054,6 +1075,7 @@ class LocalEngine {
         exit: round(exitPrice, spec.digits),
         outcome,
         pnl_r: pnlR,
+        cost_r: round(rtCost / Math.max(risk, 1e-9), 3),
         confidence: conf,
       });
       i = exitIdx + 1;
@@ -1070,8 +1092,15 @@ class LocalEngine {
       symbol: sym,
       timeframe: tf,
       source,
+      is_synthetic: source === 'DEMO',
       rr_target: rr,
       min_confidence: minConf,
+      costs: {
+        spread_pips: spec.base_spread_pips,
+        slippage_pips: spec.default_slippage_pips,
+        commission_per_lot_rt: spec.commission_per_lot_rt,
+        total_cost_r: round(trades.reduce((a, t) => a + (t.cost_r ?? 0), 0), 2),
+      },
       metrics: {
         total_trades: total,
         win_rate: total ? round((wins.length / total) * 100, 1) : 0,
@@ -1079,20 +1108,11 @@ class LocalEngine {
         expected_r: round(avgR, 2),
         total_return_pct: round(equity - 100, 2),
         max_drawdown_pct: round(maxDd, 2),
-        sharpe_proxy: total > 2 ? round(avgR * Math.sqrt(total) * 0.85, 2) : 0,
       },
       equity_curve: curve,
       trades: trades.slice(-30).reverse(),
-      feature_importance: [
-        { feature: 'EMA 20/50 Spread', key: 'ema_spread', importance: 21.3 },
-        { feature: 'MACD Histogram', key: 'macd_hist', importance: 16.4 },
-        { feature: 'RSI (14)', key: 'rsi_norm', importance: 15.1 },
-        { feature: 'Price vs EMA 20', key: 'ema20_dist', importance: 13.8 },
-        { feature: 'ATR Volatility', key: 'atr', importance: 11.2 },
-        { feature: 'ADX Strength', key: 'adx', importance: 8.7 },
-        { feature: 'Bollinger %B', key: 'bb_pct', importance: 7.4 },
-        { feature: 'Candle Body Ratio', key: 'body_ratio', importance: 6.1 },
-      ],
+      feature_importance: [],
+      limitations,
     };
   }
 
@@ -1118,31 +1138,50 @@ class LocalEngine {
     const parsed: RawBar[] = [];
     for (let r = 1; r < lines.length; r++) {
       const cols = lines[r].split(sep);
-      const dtStr = iDt >= 0 ? cols[iDt] : iDate >= 0 && iTime >= 0 ? `${cols[iDate]} ${cols[iTime]}` : cols[iTime >= 0 ? iTime : iDate];
-      const ts = Math.floor(Date.parse(dtStr.replace(/\./g, '-')) / 1000);
+      const dtStr = (
+        iDt >= 0 ? cols[iDt] : iDate >= 0 && iTime >= 0 ? `${cols[iDate]} ${cols[iTime]}` : cols[iTime >= 0 ? iTime : iDate]
+      )?.trim();
+      if (!dtStr) continue;
+      let ts = NaN;
+      if (/^\d{9,13}(\.\d+)?$/.test(dtStr)) {
+        const num = Number(dtStr);
+        ts = num > 10_000_000_000 ? Math.floor(num / 1000) : Math.floor(num);
+      } else {
+        const normalized = dtStr.replace(/^(\d{4})\.(\d{2})\.(\d{2})/, '$1-$2-$3').replace(' ', 'T');
+        const withTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`;
+        ts = Math.floor(Date.parse(withTz) / 1000);
+      }
       const o = Number(cols[iOpen]);
       const h = Number(cols[iHigh]);
       const l = Number(cols[iLow]);
       const c = Number(cols[iClose]);
-      if (!Number.isFinite(ts) || !Number.isFinite(o) || !Number.isFinite(c)) continue;
+      if (!Number.isFinite(ts) || ts <= 1_000_000_000 || ts >= 4_102_444_800) continue;
+      if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
+      if (o <= 0 || h <= 0 || l <= 0 || c <= 0) continue;
+      if (h < l || h < Math.max(o, c) - spec.pip_size * 0.1 || l > Math.min(o, c) + spec.pip_size * 0.1) continue;
       parsed.push({
         time: ts,
         open: round(o, spec.digits),
-        high: round(h, spec.digits),
-        low: round(l, spec.digits),
+        high: round(Math.max(h, o, c), spec.digits),
+        low: round(Math.min(l, o, c), spec.digits),
         close: round(c, spec.digits),
-        volume: iVol >= 0 ? Math.max(1, Math.round(Number(cols[iVol]) || 100)) : 100,
+        volume: iVol >= 0 ? Math.max(0, Math.round(Number(cols[iVol]) || 0)) : 0,
       });
     }
-    if (parsed.length < 50) throw new Error('Could not parse enough valid OHLC rows.');
+    if (parsed.length < 50) throw new Error('Could not parse enough valid OHLC rows (min 50).');
     parsed.sort((a, b) => a.time - b.time);
-    this.csvBars[sym] = { ...(this.csvBars[sym] ?? {}), [tf]: parsed.slice(-600) };
+    const dedup: RawBar[] = [];
+    for (const bar of parsed) {
+      if (dedup.length && dedup[dedup.length - 1].time === bar.time) dedup[dedup.length - 1] = bar;
+      else dedup.push(bar);
+    }
+    this.csvBars[sym] = { ...(this.csvBars[sym] ?? {}), [tf]: dedup.slice(-1000) };
     return {
       ok: true,
       symbol: sym,
       timeframe: tf,
-      rows: parsed.length,
-      last_close: parsed[parsed.length - 1].close,
+      rows: dedup.length,
+      last_close: dedup[dedup.length - 1].close,
     };
   }
 
@@ -1159,7 +1198,7 @@ class LocalEngine {
     const all = this.getSignals();
     const now = Math.floor(Date.now() / 1000);
     const rec: SignalRecord = {
-      id: Date.now(),
+      id: nextLocalId(),
       symbol: payload.symbol as PairSymbol,
       timeframe: payload.timeframe as Timeframe,
       bias: String(payload.bias),
@@ -1209,7 +1248,7 @@ class LocalEngine {
   createAlert(p: { symbol: PairSymbol; condition: 'PRICE_ABOVE' | 'PRICE_BELOW'; target_value: number; message?: string }): AlertRecord {
     const all = this.getAlerts();
     const rec: AlertRecord = {
-      id: Date.now(),
+      id: nextLocalId(),
       symbol: p.symbol,
       condition: p.condition,
       target_value: p.target_value,

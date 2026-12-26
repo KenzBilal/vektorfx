@@ -120,32 +120,52 @@ export function OverviewView({
                   </span>
                 </div>
 
-                <div className="my-3 flex justify-center">
-                  <Sparkline
-                    data={card.sparkline}
-                    color={card.bias.includes('BUY') ? '#10b981' : card.bias.includes('SELL') ? '#f43f5e' : '#f59e0b'}
-                    width={190}
-                    height={40}
-                  />
+                <div className="my-3 flex justify-center min-h-[40px] items-center">
+                  {card.unavailable ? (
+                    <span className="text-[11px] text-rose-400 font-medium text-center px-2">
+                      {card.error || 'No live data'}
+                    </span>
+                  ) : (
+                    <Sparkline
+                      data={card.sparkline}
+                      color={card.bias.includes('BUY') ? '#10b981' : card.bias.includes('SELL') ? '#f43f5e' : '#f59e0b'}
+                      width={190}
+                      height={40}
+                    />
+                  )}
                 </div>
               </div>
 
               <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-1">
                   <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${tone.bg} ${tone.text} ${tone.border}`}
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                      card.unavailable
+                        ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                        : `${tone.bg} ${tone.text} ${tone.border}`
+                    }`}
                   >
-                    {card.bias}
+                    {card.unavailable ? 'UNAVAILABLE' : card.bias}
                   </span>
-                  <span className="font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
-                    {card.confidence.toFixed(0)}% conf
-                  </span>
+                  <div className="flex items-center gap-1">
+                    {card.freshness?.is_stale && (
+                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400">STALE</span>
+                    )}
+                    {card.freshness?.market_closed && (
+                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-500/15 text-[var(--text-secondary)]">CLOSED</span>
+                    )}
+                    {!card.unavailable && (
+                      <span className="font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
+                        {card.confidence.toFixed(0)}% conf
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between text-[10px] font-mono-num text-[var(--text-muted)]">
-                  <span>RSI {card.rsi.toFixed(0)}</span>
-                  <span>ATR {card.atr_pips}p</span>
-                  <span>Spr {q.spread_pips.toFixed(1)}p</span>
+                  <span>RSI {card.unavailable ? '—' : card.rsi.toFixed(0)}</span>
+                  <span>ATR {card.unavailable ? '—' : `${card.atr_pips}p`}</span>
+                  <span>Spr {q.spread_pips !== null && q.spread_pips !== undefined ? `${q.spread_pips.toFixed(1)}p` : '—'}</span>
                 </div>
               </div>
             </button>
@@ -205,7 +225,9 @@ export function OverviewView({
               <Grid3X3 className="w-4 h-4 text-[var(--ai-cyan)]" />
               <h3 className="text-sm font-semibold">Rolling Correlation Matrix</h3>
             </div>
-            <span className="text-[10px] text-[var(--text-muted)]">{timeframe} returns</span>
+            <span className="text-[10px] text-[var(--text-muted)]">
+              {timeframe} returns{usd.correlation.aligned_bars ? ` · ${usd.correlation.aligned_bars} aligned bars` : ''}
+            </span>
           </div>
 
           {usd.correlation.labels.length > 0 ? (

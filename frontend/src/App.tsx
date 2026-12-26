@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Cable,
@@ -23,10 +23,17 @@ import type {
 import { api, fmtPrice, getWsUrl, hasLiveBackend } from './api';
 import { localEngine } from './localEngine';
 import { AnalyzeView } from './components/AnalyzeView';
-import { OverviewView } from './components/OverviewView';
-import { BacktestView } from './components/BacktestView';
-import { BridgeView } from './components/BridgeView';
 import { AlertModal } from './components/AlertModal';
+
+const OverviewView = lazy(() =>
+  import('./components/OverviewView').then((m) => ({ default: m.OverviewView }))
+);
+const BacktestView = lazy(() =>
+  import('./components/BacktestView').then((m) => ({ default: m.BacktestView }))
+);
+const BridgeView = lazy(() =>
+  import('./components/BridgeView').then((m) => ({ default: m.BridgeView }))
+);
 
 type ViewTab = 'ANALYZE' | 'OVERVIEW' | 'BACKTEST' | 'BRIDGE';
 
@@ -147,9 +154,10 @@ export function App() {
     }
   }, [view, timeframe, loadOverview]);
 
-  // Periodic background refresh of AI predictions every 20s while on Analyze
+  // Periodic background refresh of AI predictions every 20s while visible
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (document.hidden) return;
       if (view === 'ANALYZE') {
         api.analyze(symbol, timeframe).then(setAnalysis).catch(() => {});
       } else if (view === 'BRIDGE') {
@@ -240,7 +248,10 @@ export function App() {
   }, [notify]);
 
   const handleSaveSignal = async () => {
-    if (!analysis) return;
+    if (!analysis || !analysis.trade_plan) {
+      notify('Cannot save a NEUTRAL signal with no trade setup.');
+      return;
+    }
     const tp = analysis.trade_plan;
     await api.saveSignal({
       symbol: analysis.symbol,
@@ -310,34 +321,44 @@ export function App() {
   const liveActiveQuote = quotes[symbol];
   const sourceBadge =
     source === 'MT5'
-      ? { label: 'MT5 LIVE', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/35', dot: 'bg-emerald-400' }
+      ? {
+          label: mt5Status?.connected ? 'MT5 LIVE' : 'MT5 STALE',
+          cls: mt5Status?.connected
+            ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/35'
+            : 'bg-rose-500/15 text-rose-400 border-rose-500/35',
+          dot: mt5Status?.connected ? 'bg-emerald-400' : 'bg-rose-400',
+        }
+      : source === 'CSV'
+      ? { label: 'CSV DATA', cls: 'bg-violet-500/15 text-violet-300 border-violet-500/35', dot: 'bg-violet-400' }
       : source === 'MARKET'
-      ? { label: 'MARKET FEED', cls: 'bg-sky-500/15 text-sky-400 border-sky-500/35', dot: 'bg-sky-400' }
-      : { label: 'DEMO SIM', cls: 'bg-amber-500/12 text-amber-400 border-amber-500/30', dot: 'bg-amber-400' };
+      ? { label: 'DELAYED FEED', cls: 'bg-sky-500/15 text-sky-400 border-sky-500/35', dot: 'bg-sky-400' }
+      : source === 'UNAVAILABLE'
+      ? { label: 'NO DATA', cls: 'bg-rose-500/15 text-rose-400 border-rose-500/35', dot: 'bg-rose-400' }
+      : { label: 'SYNTHETIC DEMO', cls: 'bg-amber-500/12 text-amber-400 border-amber-500/30', dot: 'bg-amber-400' };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="min-h-screen w-full overflow-x-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Sticky Minimal Command Bar */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/88 backdrop-blur-xl">
-        <div className="max-w-[1600px] mx-auto px-4 h-[60px] flex items-center justify-between gap-3">
+        <div className="max-w-[1600px] mx-auto px-2.5 sm:px-4 h-[58px] sm:h-[60px] flex items-center justify-between gap-2 min-w-0">
           {/* Brand */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-sky-400 flex items-center justify-center shadow-[0_0_16px_rgba(99,102,241,0.45)]">
-              <Activity className="w-4.5 h-4.5 text-white" strokeWidth={2.5} />
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-sky-400 flex items-center justify-center shadow-[0_0_16px_rgba(99,102,241,0.45)]">
+              <Activity className="w-4 h-4 text-white" strokeWidth={2.5} aria-hidden="true" />
             </div>
-            <div className="leading-tight">
+            <div className="leading-tight hidden sm:block">
               <div className="text-sm font-bold tracking-tight flex items-center gap-1.5">
                 VektorFX
-                <span className="hidden sm:inline text-[9px] font-semibold uppercase tracking-widest px-1.5 py-0.5 rounded bg-[var(--ai-soft)] text-indigo-300">
+                <span className="text-[9px] font-semibold uppercase tracking-widest px-1.5 py-0.5 rounded bg-[var(--ai-soft)] text-indigo-300">
                   MT5
                 </span>
               </div>
-              <div className="text-[10px] text-[var(--text-muted)] hidden sm:block">Chart Analyzer & Predictor</div>
+              <div className="text-[10px] text-[var(--text-muted)]">Chart Analyzer · Read-Only</div>
             </div>
           </div>
 
           {/* Segmented Primary Navigation */}
-          <nav className="flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+          <nav aria-label="Primary navigation" className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] min-w-0">
             {(
               [
                 { id: 'ANALYZE', label: 'Analyze', icon: CandlestickChart },
@@ -349,35 +370,39 @@ export function App() {
               <button
                 key={id}
                 onClick={() => setView(id)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                aria-label={label}
+                aria-current={view === id ? 'page' : undefined}
+                className={`flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                   view === id
                     ? 'bg-indigo-600 text-white shadow-sm'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">{label}</span>
               </button>
             ))}
           </nav>
 
           {/* Right Utilities */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               onClick={() => setView('BRIDGE')}
-              title="Click to configure MT5 data source"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold tracking-wide border cursor-pointer ${sourceBadge.cls}`}
+              title="Click to configure data source"
+              aria-label={`Data source: ${sourceBadge.label}`}
+              className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full text-[9px] sm:text-[10px] font-bold tracking-wide border cursor-pointer max-w-[116px] sm:max-w-none truncate ${sourceBadge.cls}`}
             >
-              <span className={`w-1.5 h-1.5 rounded-full ${wsOnline ? 'animate-pulse-dot' : ''} ${sourceBadge.dot}`} />
-              {sourceBadge.label}
+              <span className={`w-1.5 h-1.5 shrink-0 rounded-full ${wsOnline ? 'animate-pulse-dot' : ''} ${sourceBadge.dot}`} />
+              <span className="truncate">{sourceBadge.label}</span>
             </button>
 
             <button
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-              className="p-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              className="p-1.5 sm:p-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
             >
-              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" aria-hidden="true" /> : <Moon className="w-3.5 h-3.5" aria-hidden="true" />}
             </button>
           </div>
         </div>
@@ -430,7 +455,7 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 py-3.5">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-2.5 sm:px-4 py-3.5 min-w-0">
         {view === 'ANALYZE' && (
           <AnalyzeView
             analysis={analysis}
@@ -440,7 +465,7 @@ export function App() {
             loading={loadingAnalyze}
             theme={theme}
             livePrice={analysis && analysis.symbol === symbol ? liveActiveQuote?.mid ?? null : null}
-            spreadPips={analysis && analysis.symbol === symbol ? liveActiveQuote?.spread_pips : undefined}
+            spreadPips={analysis && analysis.symbol === symbol ? liveActiveQuote?.spread_pips ?? undefined : undefined}
             balance={settings?.account_balance ?? 10000}
             riskPct={settings?.risk_pct ?? 1.0}
             onChangeRisk={handleChangeRisk}
@@ -455,41 +480,43 @@ export function App() {
           />
         )}
 
-        {view === 'OVERVIEW' && (
-          <OverviewView
-            overview={overview}
-            liveQuotes={quotes}
-            timeframe={timeframe}
-            loading={loadingOverview}
-            onSelectTimeframe={setTimeframe}
-            onSelectSymbol={(s) => {
-              setSymbol(s);
-              setView('ANALYZE');
-            }}
-            onRefresh={() => loadOverview(timeframe)}
-          />
-        )}
+        <Suspense fallback={<div className="glass-panel rounded-2xl h-64 animate-pulse" />}>
+          {view === 'OVERVIEW' && (
+            <OverviewView
+              overview={overview}
+              liveQuotes={quotes}
+              timeframe={timeframe}
+              loading={loadingOverview}
+              onSelectTimeframe={setTimeframe}
+              onSelectSymbol={(s) => {
+                setSymbol(s);
+                setView('ANALYZE');
+              }}
+              onRefresh={() => loadOverview(timeframe)}
+            />
+          )}
 
-        {view === 'BACKTEST' && (
-          <BacktestView
-            defaultSymbol={symbol}
-            defaultTimeframe={timeframe}
-            theme={theme}
-            onNotify={notify}
-          />
-        )}
+          {view === 'BACKTEST' && (
+            <BacktestView
+              defaultSymbol={symbol}
+              defaultTimeframe={timeframe}
+              theme={theme}
+              onNotify={notify}
+            />
+          )}
 
-        {view === 'BRIDGE' && (
-          <BridgeView
-            status={mt5Status}
-            settings={settings}
-            alerts={alerts}
-            onRefreshStatus={() => api.getMT5Status().then(setMt5Status).catch(() => {})}
-            onUpdateSettings={handleUpdateSettings}
-            onDeleteAlert={handleDeleteAlert}
-            onNotify={notify}
-          />
-        )}
+          {view === 'BRIDGE' && (
+            <BridgeView
+              status={mt5Status}
+              settings={settings}
+              alerts={alerts}
+              onRefreshStatus={() => api.getMT5Status().then(setMt5Status).catch(() => {})}
+              onUpdateSettings={handleUpdateSettings}
+              onDeleteAlert={handleDeleteAlert}
+              onNotify={notify}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Price Alert Modal */}

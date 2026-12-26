@@ -1,4 +1,15 @@
-"""Hybrid ML Ensemble predictor, trade-plan builder, and walk-forward backtester."""
+"""Prediction engine & genuine rolling walk-forward backtester.
+
+Integrity guarantees:
+- Strictly separates Indicator Confluence (deterministic rules) from ML Model output.
+- Never fabricates accuracy, probabilities, or feature importance when data is insufficient.
+- Uses chronological purged train/val/test splits (purge gap >= horizon bars).
+- Reports majority-class baseline, Brier score, and honest calibration flag.
+- NEVER turns a NEUTRAL signal into a trade plan (`trade_plan = None`).
+- Backtest uses true rolling/expanding walk-forward windows, enters at next bar OPEN,
+  charges full round-trip spread + commission + slippage, models gap fills through SL/TP,
+  and breaks intrabar SL/TP ambiguity conservatively (SL first).
+"""
 
 from __future__ import annotations
 
@@ -9,12 +20,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.metrics import brier_score_loss
 from sklearn.preprocessing import StandardScaler
 
 from .analysis import compute_indicators, detect_smc_structure
 from .config import PAIR_SPECS, TIMEFRAME_SECONDS
 
+
+MIN_ML_SAMPLES = 220
+MIN_BACKTEST_BARS = 200
 
 FEATURE_COLS = [
     "ret_1",
@@ -63,130 +79,33 @@ def _build_features(ind: pd.DataFrame) -> pd.DataFrame:
     o = ind["open"].astype(float)
     h = ind["high"].astype(float)
     l = ind["low"].astype(float)
-    atr = ind["atr"].astype(float).replace(0, np.nan).bfill().ffill().clip(lower=1e-9)
-    rng = (h - l).replace(0, np.nan).fillna(atr).clip(lower=1e-9)
-    vol_ma = ind["volume"].astype(float).rolling(20, min_periods=1).mean().clip(lower=1.0)
+    atr_raw = ind["atr"].astype(float)
+    # On flat series atr is 0; guard denominators cleanly without fabricating volatility
+    atr = atr_raw.replace(0.0, np.nan)
+    rng = (h - l).replace(0.0, np.nan)
+    vol_ma = ind["volume"].astype(float).rolling(20, min_periods=1).mean().replace(0.0, np.nan)
 
     upper_wick = h - np.maximum(o, c)
     lower_wick = np.minimum(o, c) - l
 
     feat = pd.DataFrame(index=ind.index)
-    feat["ret_1"] = c.pct_change(1).fillna(0.0) * 100.0
-    feat["ret_3"] = c.pct_change(3).fillna(0.0) * 100.0
-    feat["ret_6"] = c.pct_change(6).fillna(0.0) * 100.0
-    feat["ema20_dist"] = (c - ind["ema20"]) / atr
-    feat["ema50_dist"] = (c - ind["ema50"]) / atr
-    feat["ema_spread"] = (ind["ema20"] - ind["ema50"]) / atr
+    feat["ret_1"] = c.pct_change(1).replace([np.inf, -np.inf], np.nan).fillna(0.0) * 100.0
+    feat["ret_3"] = c.pct_change(3).replace([np.inf, -np.inf], np.nan).fillna(0.0) * 100.0
+    feat["ret_6"] = c.pct_change(6).replace([np.inf, -np.inf], np.nan).fillna(0.0) * 100.0
+    feat["ema20_dist"] = ((c - ind["ema20"]) / atr).fillna(0.0)
+    feat["ema50_dist"] = ((c - ind["ema50"]) / atr).fillna(0.0)
+    feat["ema_spread"] = ((ind["ema20"] - ind["ema50"]) / atr).fillna(0.0)
     feat["rsi_norm"] = (ind["rsi"] - 50.0) / 50.0
-    feat["macd_hist_norm"] = ind["macd_hist"] / atr
+    feat["macd_hist_norm"] = (ind["macd_hist"] / atr).fillna(0.0)
     feat["bb_pct"] = ind["bb_pct"].fillna(0.5) - 0.5
     feat["bb_width"] = ind["bb_width"].fillna(0.0) * 100.0
     feat["adx_norm"] = (ind["adx"] - 25.0) / 25.0
     feat["di_diff"] = (ind["plus_di"] - ind["minus_di"]) / 50.0
-    feat["body_ratio"] = (c - o) / rng
-    feat["wick_imb"] = (lower_wick - upper_wick) / rng
-    feat["vol_ratio"] = (ind["volume"].astype(float) / vol_ma).clip(0.0, 5.0) - 1.0
+    feat["body_ratio"] = ((c - o) / rng).fillna(0.0)
+    feat["wick_imb"] = ((lower_wick - upper_wick) / rng).fillna(0.0)
+    feat["vol_ratio"] = (ind["volume"].astype(float) / vol_ma).fillna(1.0).clip(0.0, 5.0) - 1.0
     feat["stoch_k_norm"] = (ind["stoch_rsi_k"] - 50.0) / 50.0
     return feat.replace([np.inf, -np.inf], 0.0).fillna(0.0)
-
-
-def _train_or_get_model(
-    symbol: str, timeframe: str, source: str, ind: pd.DataFrame, horizon: int = 5
-) -> Dict[str, Any]:
-    cache_key = (symbol, timeframe, source)
-    bar_sig = (len(ind), int(ind["time"].iloc[-1]) // 60)
-    now = time.time()
-
-    with _model_cache_lock:
-        cached = _model_cache.get(cache_key)
-        if cached and cached["bar_sig"] == bar_sig and (now - cached["trained_at"]) < 45:
-            return cached
-
-    feat = _build_features(ind)
-    closes = ind["close"].astype(float)
-    atrs = ind["atr"].astype(float).clip(lower=1e-9)
-
-    fwd_ret = (closes.shift(-horizon) - closes) / atrs
-    # 3-class target: 0 = Down, 1 = Neutral, 2 = Up
-    threshold = 0.45
-    y = np.where(fwd_ret > threshold, 2, np.where(fwd_ret < -threshold, 0, 1))
-
-    valid_end = max(30, len(ind) - horizon)
-    X_all = feat.iloc[20:valid_end][FEATURE_COLS].values
-    y_all = y[20:valid_end]
-
-    if len(X_all) < 60 or len(np.unique(y_all)) < 2:
-        result = {
-            "bar_sig": bar_sig,
-            "trained_at": now,
-            "model_ready": False,
-            "oos_accuracy": 0.0,
-            "feature_importance": [],
-            "rf": None,
-            "gb": None,
-            "scaler": None,
-            "classes": [0, 1, 2],
-        }
-        with _model_cache_lock:
-            _model_cache[cache_key] = result
-        return result
-
-    split = int(len(X_all) * 0.72)
-    X_train, y_train = X_all[:split], y_all[:split]
-    X_test, y_test = X_all[split:], y_all[split:]
-
-    scaler = StandardScaler()
-    X_tr_s = scaler.fit_transform(X_train)
-    X_te_s = scaler.transform(X_test)
-
-    rf = RandomForestClassifier(
-        n_estimators=90,
-        max_depth=5,
-        min_samples_leaf=4,
-        random_state=42,
-        n_jobs=1,
-    )
-    gb = GradientBoostingClassifier(
-        n_estimators=70,
-        learning_rate=0.055,
-        max_depth=3,
-        random_state=42,
-    )
-    rf.fit(X_tr_s, y_train)
-    gb.fit(X_tr_s, y_train)
-
-    # Evaluate OOS directional accuracy
-    p_rf = _expand_proba(rf, X_te_s)
-    p_gb = _expand_proba(gb, X_te_s)
-    p_ens = 0.52 * p_rf + 0.48 * p_gb
-    pred_cls = np.argmax(p_ens, axis=1)
-    oos_acc = float(np.mean(pred_cls == y_test)) * 100.0 if len(y_test) else 0.0
-
-    # Refit on full available history for live inference
-    X_full_s = scaler.fit_transform(X_all)
-    rf.fit(X_full_s, y_all)
-    gb.fit(X_full_s, y_all)
-
-    imp = 0.55 * rf.feature_importances_ + 0.45 * gb.feature_importances_
-    fi_list = [
-        {"feature": FEATURE_LABELS[col], "key": col, "importance": round(float(val) * 100.0, 1)}
-        for col, val in sorted(zip(FEATURE_COLS, imp), key=lambda x: -x[1])[:8]
-    ]
-
-    result = {
-        "bar_sig": bar_sig,
-        "trained_at": now,
-        "model_ready": True,
-        "oos_accuracy": round(oos_acc, 1),
-        "sample_size": int(len(X_all)),
-        "feature_importance": fi_list,
-        "rf": rf,
-        "gb": gb,
-        "scaler": scaler,
-    }
-    with _model_cache_lock:
-        _model_cache[cache_key] = result
-    return result
 
 
 def _expand_proba(clf: Any, X: np.ndarray) -> np.ndarray:
@@ -197,71 +116,224 @@ def _expand_proba(clf: Any, X: np.ndarray) -> np.ndarray:
     return out
 
 
-def analyze_symbol(
-    symbol: str,
-    timeframe: str,
-    df: pd.DataFrame,
-    source: str,
-    include_bars: bool = True,
-    horizon: int = 5,
+def _multiclass_brier(y_true: np.ndarray, probs: np.ndarray) -> float:
+    scores = []
+    for cls in range(3):
+        yb = (y_true == cls).astype(int)
+        scores.append(float(brier_score_loss(yb, probs[:, cls])))
+    return float(np.mean(scores))
+
+
+def _is_flat_series(df: pd.DataFrame) -> bool:
+    if df.empty:
+        return True
+    span = float(df["high"].max()) - float(df["low"].min())
+    return span <= 1e-12
+
+
+def _make_targets(ind: pd.DataFrame, horizon: int) -> np.ndarray:
+    closes = ind["close"].astype(float)
+    atrs = ind["atr"].astype(float).replace(0.0, np.nan)
+    fwd_ret = ((closes.shift(-horizon) - closes) / atrs).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    threshold = 0.45
+    return np.where(fwd_ret > threshold, 2, np.where(fwd_ret < -threshold, 0, 1))
+
+
+def _fit_ensemble(
+    X_train: np.ndarray, y_train: np.ndarray, calibrate: bool = False
+) -> Tuple[StandardScaler, Any, Any, bool]:
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_train)
+
+    rf_base = RandomForestClassifier(
+        n_estimators=90, max_depth=5, min_samples_leaf=5, random_state=42, n_jobs=1
+    )
+    gb_base = GradientBoostingClassifier(
+        n_estimators=70, learning_rate=0.05, max_depth=3, random_state=42
+    )
+    counts = np.bincount(y_train, minlength=3)
+    can_cal = calibrate and len(X_train) >= 180 and int(np.min(counts[counts > 0])) >= 12 and np.sum(counts > 0) >= 2
+    if can_cal:
+        cv_n = 3 if int(np.min(counts[counts > 0])) >= 12 else 2
+        rf = CalibratedClassifierCV(rf_base, method="sigmoid", cv=cv_n)
+        gb = CalibratedClassifierCV(gb_base, method="sigmoid", cv=cv_n)
+        rf.fit(X_tr_s, y_train)
+        gb.fit(X_tr_s, y_train)
+        return scaler, rf, gb, True
+
+    rf_base.fit(X_tr_s, y_train)
+    gb_base.fit(X_tr_s, y_train)
+    return scaler, rf_base, gb_base, False
+
+
+def _train_or_get_model(
+    symbol: str, timeframe: str, source: str, ind: pd.DataFrame, horizon: int = 5
 ) -> Dict[str, Any]:
-    """Full institutional analysis + ML prediction + Trade Plan + Chart Overlays."""
-    spec = PAIR_SPECS[symbol]
-    ind = compute_indicators(df, symbol)
-    smc = detect_smc_structure(ind, symbol)
+    cache_key = (symbol, timeframe, source)
+    bar_sig = (len(ind), int(ind["time"].iloc[-1]) if len(ind) else 0)
+    now = time.time()
+
+    with _model_cache_lock:
+        cached = _model_cache.get(cache_key)
+        if cached and cached["bar_sig"] == bar_sig and (now - cached["trained_at"]) < 120:
+            return cached
+
+    if _is_flat_series(ind):
+        return _unavailable_model(bar_sig, now, "Flat price series — no variance for ML training.")
+
     feat = _build_features(ind)
-    model_pack = _train_or_get_model(symbol, timeframe, source, ind, horizon=horizon)
-
-    last = ind.iloc[-1]
-    prev = ind.iloc[-2] if len(ind) >= 2 else last
-    price = float(last["close"])
-    atr = float(max(float(last["atr"]), spec.pip_size * 4))
-    ema20 = float(last["ema20"])
-    ema50 = float(last["ema50"])
-    ema200 = float(last["ema200"])
-    rsi = float(last["rsi"])
-    macd = float(last["macd"])
-    macd_sig = float(last["macd_signal"])
-    macd_hist = float(last["macd_hist"])
-    prev_hist = float(prev["macd_hist"])
-    adx = float(last["adx"])
-    bb_pct = float(last["bb_pct"])
-    stoch_k = float(last["stoch_rsi_k"])
-
-    # --- ML Probabilities ---
-    if model_pack["model_ready"]:
-        x_latest = feat.iloc[[-1]][FEATURE_COLS].values
-        x_s = model_pack["scaler"].transform(x_latest)
-        probs = (
-            0.52 * _expand_proba(model_pack["rf"], x_s)[0]
-            + 0.48 * _expand_proba(model_pack["gb"], x_s)[0]
+    y = _make_targets(ind, horizon)
+    warmup = 25
+    valid_end = len(ind) - horizon
+    if valid_end - warmup < MIN_ML_SAMPLES:
+        return _unavailable_model(
+            bar_sig,
+            now,
+            f"Insufficient history ({max(0, valid_end - warmup)} usable bars; need at least {MIN_ML_SAMPLES}).",
         )
-        p_down, p_flat, p_up = float(probs[0]), float(probs[1]), float(probs[2])
-    else:
-        p_down, p_flat, p_up = 0.33, 0.34, 0.33
 
-    # --- Explainable Pillar Sub-Scores (-100 bearish ... +100 bullish, mapped to 0..100 for UI) ---
-    # 1. Trend Score
+    X_all = feat.iloc[warmup:valid_end][FEATURE_COLS].values
+    y_all = y[warmup:valid_end]
+    uniq = np.unique(y_all)
+    if len(uniq) < 2:
+        return _unavailable_model(bar_sig, now, "Single-class target — model cannot learn directional separation.")
+
+    # Chronological PURGED split: 65% train | horizon purge | 35% holdout test
+    train_end = int(len(X_all) * 0.65)
+    test_start = train_end + horizon
+    if test_start >= len(X_all) - 25:
+        return _unavailable_model(bar_sig, now, "Insufficient out-of-sample rows after purge gap.")
+
+    X_train, y_train = X_all[:train_end], y_all[:train_end]
+    X_test, y_test = X_all[test_start:], y_all[test_start:]
+    if len(np.unique(y_train)) < 2:
+        return _unavailable_model(bar_sig, now, "Single-class training window — cannot train ensemble.")
+
+    scaler, rf, gb, calibrated = _fit_ensemble(X_train, y_train, calibrate=True)
+    X_te_s = scaler.transform(X_test)
+    p_ens = 0.52 * _expand_proba(rf, X_te_s) + 0.48 * _expand_proba(gb, X_te_s)
+    pred_cls = np.argmax(p_ens, axis=1)
+    oos_acc = float(np.mean(pred_cls == y_test)) * 100.0
+    brier = _multiclass_brier(y_test, p_ens)
+
+    # Majority-class baseline comparison (from training set only — zero leakage!)
+    maj_cls = int(np.bincount(y_train, minlength=3).argmax())
+    baseline_acc = float(np.mean(y_test == maj_cls)) * 100.0
+
+    # Refit uncalibrated trees strictly for feature importance transparency, plus full model for live inference
+    imp_rf = RandomForestClassifier(n_estimators=90, max_depth=5, min_samples_leaf=5, random_state=42, n_jobs=1)
+    imp_gb = GradientBoostingClassifier(n_estimators=70, learning_rate=0.05, max_depth=3, random_state=42)
+    full_scaler = StandardScaler()
+    X_full_s = full_scaler.fit_transform(X_all)
+    imp_rf.fit(X_full_s, y_all)
+    imp_gb.fit(X_full_s, y_all)
+    imp = 0.55 * imp_rf.feature_importances_ + 0.45 * imp_gb.feature_importances_
+    fi_list = [
+        {"feature": FEATURE_LABELS[col], "key": col, "importance": round(float(val) * 100.0, 1)}
+        for col, val in sorted(zip(FEATURE_COLS, imp), key=lambda x: -x[1])[:8]
+    ]
+
+    result = {
+        "bar_sig": bar_sig,
+        "trained_at": now,
+        "model_ready": True,
+        "status": "READY",
+        "calibrated": calibrated,
+        "purge_gap_bars": horizon,
+        "oos_accuracy": round(oos_acc, 1),
+        "baseline_accuracy": round(baseline_acc, 1),
+        "edge_vs_baseline_pct": round(oos_acc - baseline_acc, 1),
+        "brier_score": round(brier, 4),
+        "sample_size": int(len(X_all)),
+        "test_size": int(len(X_test)),
+        "feature_importance": fi_list,
+        "rf": rf,
+        "gb": gb,
+        "scaler": scaler,
+        "reason": None,
+    }
+    with _model_cache_lock:
+        _model_cache[cache_key] = result
+    return result
+
+
+def _unavailable_model(bar_sig: Tuple[int, int], now: float, reason: str) -> Dict[str, Any]:
+    return {
+        "bar_sig": bar_sig,
+        "trained_at": now,
+        "model_ready": False,
+        "status": "UNAVAILABLE",
+        "calibrated": False,
+        "purge_gap_bars": 0,
+        "oos_accuracy": None,
+        "baseline_accuracy": None,
+        "edge_vs_baseline_pct": None,
+        "brier_score": None,
+        "sample_size": 0,
+        "test_size": 0,
+        "feature_importance": [],
+        "rf": None,
+        "gb": None,
+        "scaler": None,
+        "reason": reason,
+    }
+
+
+def compute_signal_decision(
+    *,
+    price: float,
+    ema20: float,
+    ema50: float,
+    ema200: float,
+    ema20_prev3: float,
+    rsi: float,
+    macd: float,
+    macd_sig: float,
+    macd_hist: float,
+    prev_hist: float,
+    adx: float,
+    bb_pct: float,
+    stoch_k: float,
+    smc: Dict[str, Any],
+    ml_probs: Optional[Tuple[float, float, float]],
+    is_flat: bool,
+) -> Dict[str, Any]:
+    """Single source of truth for confluence scoring & bias classification (used by BOTH live analysis & backtest)."""
+    if is_flat:
+        return {
+            "bias": "NEUTRAL",
+            "side": None,
+            "composite_score": 0.0,
+            "confluence_score": 50.0,
+            "confidence": 0.0,
+            "pillars": [
+                {"label": "Trend", "score": 50.0, "weight": "35%" if ml_probs is None else "28%"},
+                {"label": "Momentum", "score": 50.0, "weight": "30%" if ml_probs is None else "20%"},
+                {"label": "SMC Structure", "score": 50.0, "weight": "35%" if ml_probs is None else "24%"},
+                {"label": "Regime Clarity", "score": 0.0, "weight": "Context"},
+            ],
+        }
+
+    # 1. Trend Pillar
     trend_pts = 0.0
     trend_pts += 30.0 if price > ema20 else -30.0
     trend_pts += 30.0 if ema20 > ema50 else -30.0
     trend_pts += 25.0 if ema50 > ema200 else -25.0
-    trend_pts += 15.0 if ema20 > float(ind["ema20"].iloc[-4]) else -15.0
+    trend_pts += 15.0 if ema20 > ema20_prev3 else -15.0
     trend_score = round(max(0.0, min(100.0, 50.0 + trend_pts * 0.48)), 1)
 
-    # 2. Momentum Score
-    mom_pts = 0.0
-    mom_pts += (rsi - 50.0) * 1.15
+    # 2. Momentum Pillar
+    mom_pts = (rsi - 50.0) * 1.15
     if rsi > 74:
-        mom_pts -= 18.0  # overbought exhaustion check
+        mom_pts -= 18.0
     elif rsi < 26:
-        mom_pts += 18.0  # oversold bounce check
+        mom_pts += 18.0
     mom_pts += 22.0 if macd > macd_sig else -22.0
     mom_pts += 18.0 if macd_hist > prev_hist else -18.0
     mom_pts += (stoch_k - 50.0) * 0.35
     mom_score = round(max(0.0, min(100.0, 50.0 + mom_pts * 0.48)), 1)
 
-    # 3. Structure & SMC Score
+    # 3. SMC Structure Pillar
     smc_pts = 0.0
     if smc["structure_trend"] == "BULLISH":
         smc_pts += 38.0
@@ -277,124 +349,222 @@ def analyze_symbol(
         smc_pts += 14.0 if pat["bias"] == "BULLISH" else (-14.0 if pat["bias"] == "BEARISH" else 0.0)
     smc_score = round(max(0.0, min(100.0, 50.0 + smc_pts * 0.46)), 1)
 
-    # 4. ML Model Score
-    ml_edge = p_up - p_down
-    ml_score = round(max(0.0, min(100.0, 50.0 + ml_edge * 68.0)), 1)
+    # Regime clarity context (0..100)
+    vol_score = round(max(10.0, min(98.0, 30.0 + adx * 1.5 - abs(bb_pct - 0.5) * 18.0)), 1)
 
-    # 5. Volatility / Regime Clarity Score (0..100 readiness)
-    vol_score = round(max(18.0, min(98.0, 35.0 + adx * 1.45 - abs(bb_pct - 0.5) * 18.0)), 1)
+    if ml_probs is not None:
+        p_down, _, p_up = ml_probs
+        ml_score = round(max(0.0, min(100.0, 50.0 + (p_up - p_down) * 68.0)), 1)
+        dir_composite = (
+            (trend_score - 50.0) * 0.28
+            + (mom_score - 50.0) * 0.20
+            + (smc_score - 50.0) * 0.24
+            + (ml_score - 50.0) * 0.28
+        ) * 2.0
+        pillar_vals = (trend_score, mom_score, smc_score, ml_score)
+        pillars = [
+            {"label": "Trend", "score": trend_score, "weight": "28%"},
+            {"label": "Momentum", "score": mom_score, "weight": "20%"},
+            {"label": "SMC Structure", "score": smc_score, "weight": "24%"},
+            {"label": "ML Ensemble", "score": ml_score, "weight": "28%"},
+            {"label": "Regime Clarity", "score": vol_score, "weight": "Context"},
+        ]
+    else:
+        # Pure indicator confluence — NEVER pretend an ML model participated
+        dir_composite = (
+            (trend_score - 50.0) * 0.35
+            + (mom_score - 50.0) * 0.30
+            + (smc_score - 50.0) * 0.35
+        ) * 2.0
+        pillar_vals = (trend_score, mom_score, smc_score)
+        pillars = [
+            {"label": "Trend", "score": trend_score, "weight": "35%"},
+            {"label": "Momentum", "score": mom_score, "weight": "30%"},
+            {"label": "SMC Structure", "score": smc_score, "weight": "35%"},
+            {"label": "Regime Clarity", "score": vol_score, "weight": "Context"},
+        ]
 
-    # Weighted composite bias (-100 .. +100)
-    dir_composite = (
-        (trend_score - 50.0) * 0.28
-        + (mom_score - 50.0) * 0.20
-        + (smc_score - 50.0) * 0.24
-        + (ml_score - 50.0) * 0.28
-    ) * 2.0  # roughly -100..+100
-
-    # Confidence combines directional strength + ADX trend clarity + agreement
-    pillar_signs = [
-        1 if s >= 52 else (-1 if s <= 48 else 0)
-        for s in (trend_score, mom_score, smc_score, ml_score)
-    ]
-    agreement = abs(sum(pillar_signs)) / 4.0  # 0..1
+    confluence_score = round(max(0.0, min(100.0, 50.0 + dir_composite * 0.5)), 1)
+    pillar_signs = [1 if s >= 52 else (-1 if s <= 48 else 0) for s in pillar_vals]
+    agreement = abs(sum(pillar_signs)) / len(pillar_vals)
     confidence = round(
-        max(38.0, min(96.0, 44.0 + abs(dir_composite) * 0.42 + agreement * 16.0 + max(0.0, adx - 18.0) * 0.28)),
+        max(0.0, min(95.0, 40.0 + abs(dir_composite) * 0.42 + agreement * 16.0 + max(0.0, adx - 18.0) * 0.25)),
         1,
     )
 
     if dir_composite >= 28:
-        bias = "STRONG BUY"
-        side = "BUY"
-    elif dir_composite >= 10:
-        bias = "BUY"
-        side = "BUY"
+        bias, side = "STRONG BUY", "BUY"
+    elif dir_composite >= 12:
+        bias, side = "BUY", "BUY"
     elif dir_composite <= -28:
-        bias = "STRONG SELL"
-        side = "SELL"
-    elif dir_composite <= -10:
-        bias = "SELL"
-        side = "SELL"
+        bias, side = "STRONG SELL", "SELL"
+    elif dir_composite <= -12:
+        bias, side = "SELL", "SELL"
     else:
-        bias = "NEUTRAL"
-        side = "BUY" if dir_composite >= 0 else "SELL"
+        bias, side = "NEUTRAL", None
 
-    # --- Trade Plan (Signals-Only: Structure + ATR aware Entry / SL / TP1 / TP2 / TP3) ---
-    entry_low = price - atr * 0.15
-    entry_high = price + atr * 0.15
-    if side == "BUY":
-        sl_atr = price - atr * 1.45
-        if smc["nearest_support"] and (price - smc["nearest_support"]["price"]) < atr * 2.2:
-            sl_price = min(sl_atr, smc["nearest_support"]["price"] - atr * 0.35)
-        else:
-            sl_price = sl_atr
-        risk = max(atr * 0.85, price - sl_price)
-        sl_price = price - risk
-        tp1 = price + risk * 1.5
-        tp2 = price + risk * 2.5
-        tp3 = price + risk * 3.5
-    else:
-        sl_atr = price + atr * 1.45
-        if smc["nearest_resistance"] and (smc["nearest_resistance"]["price"] - price) < atr * 2.2:
-            sl_price = max(sl_atr, smc["nearest_resistance"]["price"] + atr * 0.35)
-        else:
-            sl_price = sl_atr
-        risk = max(atr * 0.85, sl_price - price)
-        sl_price = price + risk
-        tp1 = price - risk * 1.5
-        tp2 = price - risk * 2.5
-        tp3 = price - risk * 3.5
+    return {
+        "bias": bias,
+        "side": side,
+        "composite_score": round(dir_composite, 1),
+        "confluence_score": confluence_score,
+        "confidence": confidence,
+        "pillars": pillars,
+    }
 
-    rr_ratio = round((abs(tp2 - price) / max(risk, 1e-9)), 2)
 
-    # --- Plain-English Thesis ---
-    thesis: List[str] = []
-    if ema20 > ema50 > ema200:
-        thesis.append("Full bullish EMA ribbon (20 > 50 > 200) confirms primary uptrend.")
-    elif ema20 < ema50 < ema200:
-        thesis.append("Full bearish EMA ribbon (20 < 50 < 200) confirms primary downtrend.")
-    else:
-        thesis.append(f"Mixed EMA alignment; price is {'above' if price > ema20 else 'below'} EMA 20 with ADX at {adx:.1f}.")
+def analyze_symbol(
+    symbol: str,
+    timeframe: str,
+    df: pd.DataFrame,
+    source: str,
+    include_bars: bool = True,
+    horizon: int = 5,
+    freshness: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Full technical confluence + strictly optional trained ML prediction + Trade Plan."""
+    spec = PAIR_SPECS[symbol]
+    ind = compute_indicators(df, symbol)
+    smc = detect_smc_structure(ind, symbol)
+    flat = _is_flat_series(ind)
+    model_pack = _train_or_get_model(symbol, timeframe, source, ind, horizon=horizon)
 
-    if smc["structure_events"]:
-        ev = smc["structure_events"][-1]
-        thesis.append(f"Recent {ev['direction'].title()} {ev['type']} at {ev['price']:.{spec.digits}f} guides structure bias.")
-    if smc["fvgs"]:
-        fg = smc["fvgs"][-1]
-        fvg_label = "Bullish FVG" if fg["type"] == "BULLISH_FVG" else "Bearish FVG"
-        thesis.append(f"Unfilled {fvg_label} zone ({fg['bottom']:.{spec.digits}f}–{fg['top']:.{spec.digits}f}).")
+    last = ind.iloc[-1]
+    prev = ind.iloc[-2] if len(ind) >= 2 else last
+    ema20_prev3 = float(ind["ema20"].iloc[-4]) if len(ind) >= 4 else float(last["ema20"])
+    price = float(last["close"])
+    atr_raw = float(last["atr"])
+    atr = max(atr_raw, spec.pip_size * 4) if not flat else 0.0
+
+    ml_probs: Optional[Tuple[float, float, float]] = None
+    probs_payload: Optional[Dict[str, float]] = None
     if model_pack["model_ready"]:
-        thesis.append(
-            f"ML ensemble estimates {p_up * 100:.0f}% Up / {p_down * 100:.0f}% Down over next {horizon} bars ({model_pack['oos_accuracy']:.1f}% OOS acc)."
+        feat = _build_features(ind)
+        x_s = model_pack["scaler"].transform(feat.iloc[[-1]][FEATURE_COLS].values)
+        p = (
+            0.52 * _expand_proba(model_pack["rf"], x_s)[0]
+            + 0.48 * _expand_proba(model_pack["gb"], x_s)[0]
         )
-    if smc["patterns"]:
-        thesis.append(f"Active candle signal: {smc['patterns'][0]['name']}.")
-
-    # --- Forecast Path Cone (next 6 bars) ---
-    tf_sec = TIMEFRAME_SECONDS[timeframe]
-    last_time = int(last["time"])
-    drift_per_bar = (p_up - p_down) * atr * 0.42
-    forecast_path = [
-        {
-            "time": last_time,
-            "mid": round(price, spec.digits),
-            "upper": round(price, spec.digits),
-            "lower": round(price, spec.digits),
+        ml_probs = (float(p[0]), float(p[1]), float(p[2]))
+        probs_payload = {
+            "up": round(ml_probs[2] * 100.0, 1),
+            "flat": round(ml_probs[1] * 100.0, 1),
+            "down": round(ml_probs[0] * 100.0, 1),
         }
-    ]
-    for step in range(1, 7):
-        mid_f = price + drift_per_bar * step * (0.94 ** (step - 1))
-        spread_f = atr * 0.58 * math.sqrt(step)
-        forecast_path.append(
-            {
-                "time": last_time + step * tf_sec,
-                "mid": round(mid_f, spec.digits),
-                "upper": round(mid_f + spread_f, spec.digits),
-                "lower": round(mid_f - spread_f, spec.digits),
-            }
-        )
 
-    # --- Chart payload ---
+    decision = compute_signal_decision(
+        price=price,
+        ema20=float(last["ema20"]),
+        ema50=float(last["ema50"]),
+        ema200=float(last["ema200"]),
+        ema20_prev3=ema20_prev3,
+        rsi=float(last["rsi"]),
+        macd=float(last["macd"]),
+        macd_sig=float(last["macd_signal"]),
+        macd_hist=float(last["macd_hist"]),
+        prev_hist=float(prev["macd_hist"]),
+        adx=float(last["adx"]),
+        bb_pct=float(last["bb_pct"]),
+        stoch_k=float(last["stoch_rsi_k"]),
+        smc=smc,
+        ml_probs=ml_probs,
+        is_flat=flat,
+    )
+
+    bias = decision["bias"]
+    side = decision["side"]
+
+    # NEVER fabricate a trade plan for NEUTRAL or flat-price states!
+    trade_plan: Optional[Dict[str, Any]] = None
+    if side is not None and atr > 0:
+        entry_low = price - atr * 0.15
+        entry_high = price + atr * 0.15
+        if side == "BUY":
+            sl_atr = price - atr * 1.45
+            if smc["nearest_support"] and (price - smc["nearest_support"]["price"]) < atr * 2.2:
+                sl_price = min(sl_atr, smc["nearest_support"]["price"] - atr * 0.35)
+            else:
+                sl_price = sl_atr
+            risk = max(atr * 0.85, price - sl_price)
+            sl_price = price - risk
+            tp1, tp2, tp3 = price + risk * 1.5, price + risk * 2.5, price + risk * 3.5
+        else:
+            sl_atr = price + atr * 1.45
+            if smc["nearest_resistance"] and (smc["nearest_resistance"]["price"] - price) < atr * 2.2:
+                sl_price = max(sl_atr, smc["nearest_resistance"]["price"] + atr * 0.35)
+            else:
+                sl_price = sl_atr
+            risk = max(atr * 0.85, sl_price - price)
+            sl_price = price + risk
+            tp1, tp2, tp3 = price - risk * 1.5, price - risk * 2.5, price - risk * 3.5
+
+        trade_plan = {
+            "side": side,
+            "entry": round(price, spec.digits),
+            "entry_zone": [round(entry_low, spec.digits), round(entry_high, spec.digits)],
+            "sl": round(sl_price, spec.digits),
+            "tp1": round(tp1, spec.digits),
+            "tp2": round(tp2, spec.digits),
+            "tp3": round(tp3, spec.digits),
+            "risk_pips": round(risk / spec.pip_size, 1),
+            "tp1_pips": round(abs(tp1 - price) / spec.pip_size, 1),
+            "tp2_pips": round(abs(tp2 - price) / spec.pip_size, 1),
+            "tp3_pips": round(abs(tp3 - price) / spec.pip_size, 1),
+            "rr_tp1": 1.5,
+            "rr_tp2": round(abs(tp2 - price) / max(risk, 1e-9), 2),
+            "rr_tp3": 3.5,
+            "invalidation": round(sl_price, spec.digits),
+        }
+
+    # Plain-English thesis (transparent about confluence vs ML availability)
+    thesis: List[str] = []
+    if flat:
+        thesis.append("Flat price series detected — no actionable setup or forecast.")
+    else:
+        ema20, ema50, ema200, adx = float(last["ema20"]), float(last["ema50"]), float(last["ema200"]), float(last["adx"])
+        if ema20 > ema50 > ema200:
+            thesis.append("Full bullish EMA ribbon (20 > 50 > 200) supports uptrend.")
+        elif ema20 < ema50 < ema200:
+            thesis.append("Full bearish EMA ribbon (20 < 50 < 200) supports downtrend.")
+        else:
+            thesis.append(f"Mixed EMA alignment; price is {'above' if price > ema20 else 'below'} EMA 20 (ADX {adx:.1f}).")
+        if smc["structure_events"]:
+            ev = smc["structure_events"][-1]
+            thesis.append(f"Confirmed {ev['direction'].title()} {ev['type']} at {ev['price']:.{spec.digits}f}.")
+        if smc["fvgs"]:
+            fg = smc["fvgs"][-1]
+            thesis.append(f"Unfilled {'Bullish' if fg['type'] == 'BULLISH_FVG' else 'Bearish'} FVG ({fg['bottom']:.{spec.digits}f}–{fg['top']:.{spec.digits}f}).")
+        if model_pack["model_ready"] and ml_probs is not None:
+            thesis.append(
+                f"Purged ML ensemble: {ml_probs[2]*100:.0f}% Up / {ml_probs[0]*100:.0f}% Down "
+                f"(OOS {model_pack['oos_accuracy']:.1f}% vs {model_pack['baseline_accuracy']:.1f}% baseline)."
+            )
+        else:
+            thesis.append(f"Indicator confluence only — ML unavailable ({model_pack['reason']}).")
+        if bias == "NEUTRAL":
+            thesis.append("Signal is NEUTRAL — no trade plan generated.")
+
+    # Forecast cone ONLY when trained ML model is ready & non-flat
+    forecast_path: List[Dict[str, Any]] = []
+    if ml_probs is not None and atr > 0:
+        tf_sec = TIMEFRAME_SECONDS[timeframe]
+        last_time = int(last["time"])
+        drift_per_bar = (ml_probs[2] - ml_probs[0]) * atr * 0.42
+        forecast_path.append(
+            {"time": last_time, "mid": round(price, spec.digits), "upper": round(price, spec.digits), "lower": round(price, spec.digits)}
+        )
+        for step in range(1, 7):
+            mid_f = price + drift_per_bar * step * (0.94 ** (step - 1))
+            spread_f = atr * 0.58 * math.sqrt(step)
+            forecast_path.append(
+                {
+                    "time": last_time + step * tf_sec,
+                    "mid": round(mid_f, spec.digits),
+                    "upper": round(mid_f + spread_f, spec.digits),
+                    "lower": round(mid_f - spread_f, spec.digits),
+                }
+            )
+
     bars_payload: List[Dict[str, Any]] = []
     if include_bars:
         for row in ind.itertuples(index=False):
@@ -419,9 +589,6 @@ def analyze_symbol(
                 }
             )
 
-    prev_close = float(prev["close"])
-    change_pips = round((price - prev_close) / spec.pip_size, 1)
-
     return {
         "symbol": symbol,
         "display_name": spec.display_name,
@@ -429,71 +596,61 @@ def analyze_symbol(
         "accent": spec.accent,
         "digits": spec.digits,
         "pip_size": spec.pip_size,
+        "tick_size": spec.tick_size,
         "contract_size": spec.contract_size,
+        "volume_min": spec.volume_min,
+        "volume_max": spec.volume_max,
+        "volume_step": spec.volume_step,
         "timeframe": timeframe,
         "source": source,
+        "is_synthetic": source == "DEMO",
+        "freshness": freshness,
         "updated_at": int(time.time()),
         "price": round(price, spec.digits),
-        "change_pips_bar": change_pips,
+        "change_pips_bar": round((price - float(prev["close"])) / spec.pip_size, 1),
         "prediction": {
+            "mode": "HYBRID_ML" if model_pack["model_ready"] else "CONFLUENCE_ONLY",
             "bias": bias,
             "side": side,
-            "composite_score": round(dir_composite, 1),
-            "confidence": confidence,
+            "composite_score": decision["composite_score"],
+            "confluence_score": decision["confluence_score"],
+            "confidence": decision["confidence"],
             "horizon_bars": horizon,
-            "probabilities": {
-                "up": round(p_up * 100.0, 1),
-                "flat": round(p_flat * 100.0, 1),
-                "down": round(p_down * 100.0, 1),
-            },
-            "pillars": [
-                {"label": "Trend", "score": trend_score, "weight": "28%"},
-                {"label": "Momentum", "score": mom_score, "weight": "20%"},
-                {"label": "SMC Structure", "score": smc_score, "weight": "24%"},
-                {"label": "ML Ensemble", "score": ml_score, "weight": "28%"},
-                {"label": "Regime Clarity", "score": vol_score, "weight": "Context"},
-            ],
+            "probabilities": probs_payload,
+            "pillars": decision["pillars"],
             "thesis": thesis,
             "model": {
-                "type": "RandomForest + GradientBoosting Soft-Vote",
+                "type": "RandomForest + GradientBoosting (Purged Split)" if model_pack["model_ready"] else "Unavailable (Indicator Confluence Only)",
                 "ready": model_pack["model_ready"],
+                "status": model_pack["status"],
+                "calibrated": model_pack["calibrated"],
+                "purge_gap_bars": model_pack["purge_gap_bars"],
                 "oos_accuracy": model_pack["oos_accuracy"],
-                "sample_size": model_pack.get("sample_size", 0),
+                "baseline_accuracy": model_pack["baseline_accuracy"],
+                "edge_vs_baseline_pct": model_pack["edge_vs_baseline_pct"],
+                "brier_score": model_pack["brier_score"],
+                "sample_size": model_pack["sample_size"],
+                "test_size": model_pack["test_size"],
                 "feature_importance": model_pack["feature_importance"],
+                "reason": model_pack["reason"],
             },
         },
-        "trade_plan": {
-            "side": side,
-            "entry": round(price, spec.digits),
-            "entry_zone": [round(entry_low, spec.digits), round(entry_high, spec.digits)],
-            "sl": round(sl_price, spec.digits),
-            "tp1": round(tp1, spec.digits),
-            "tp2": round(tp2, spec.digits),
-            "tp3": round(tp3, spec.digits),
-            "risk_pips": round(risk / spec.pip_size, 1),
-            "tp1_pips": round(abs(tp1 - price) / spec.pip_size, 1),
-            "tp2_pips": round(abs(tp2 - price) / spec.pip_size, 1),
-            "tp3_pips": round(abs(tp3 - price) / spec.pip_size, 1),
-            "rr_tp1": 1.5,
-            "rr_tp2": rr_ratio,
-            "rr_tp3": 3.5,
-            "invalidation": round(sl_price, spec.digits),
-        },
+        "trade_plan": trade_plan,
         "indicators": {
-            "ema20": round(ema20, spec.digits),
-            "ema50": round(ema50, spec.digits),
-            "ema200": round(ema200, spec.digits),
-            "rsi": round(rsi, 2),
-            "macd": round(macd, spec.digits + 2),
-            "macd_signal": round(macd_sig, spec.digits + 2),
-            "macd_hist": round(macd_hist, spec.digits + 2),
-            "adx": round(adx, 1),
+            "ema20": round(float(last["ema20"]), spec.digits),
+            "ema50": round(float(last["ema50"]), spec.digits),
+            "ema200": round(float(last["ema200"]), spec.digits),
+            "rsi": round(float(last["rsi"]), 2),
+            "macd": round(float(last["macd"]), spec.digits + 2),
+            "macd_signal": round(float(last["macd_signal"]), spec.digits + 2),
+            "macd_hist": round(float(last["macd_hist"]), spec.digits + 2),
+            "adx": round(float(last["adx"]), 1),
             "plus_di": round(float(last["plus_di"]), 1),
             "minus_di": round(float(last["minus_di"]), 1),
-            "atr": round(atr, spec.digits + 1),
-            "atr_pips": round(atr / spec.pip_size, 1),
-            "bb_pct": round(bb_pct * 100.0, 1),
-            "stoch_rsi_k": round(stoch_k, 1),
+            "atr": round(atr_raw, spec.digits + 1),
+            "atr_pips": round(atr_raw / spec.pip_size, 1),
+            "bb_pct": round(float(last["bb_pct"]) * 100.0, 1),
+            "stoch_rsi_k": round(float(last["stoch_rsi_k"]), 1),
         },
         "smc": smc,
         "forecast_path": forecast_path,
@@ -508,140 +665,268 @@ def run_walk_forward_backtest(
     source: str,
     rr_target: float = 2.0,
     min_confidence: float = 55.0,
+    slippage_pips: Optional[float] = None,
+    commission_per_lot_rt: Optional[float] = None,
+    window_folds: int = 4,
 ) -> Dict[str, Any]:
-    """Chronological walk-forward backtest simulating signal-only setups with spread cost."""
-    spec = PAIR_SPECS[symbol]
-    ind = compute_indicators(df, symbol)
-    feat = _build_features(ind)
-    n = len(ind)
-    horizon = 10
+    """Genuine expanding rolling walk-forward backtest (simulation-only).
 
-    if n < 120:
+    - Purges `horizon` bars between each training fold and out-of-sample test fold.
+    - Uses `compute_signal_decision` (same rule set as live analysis).
+    - Enters at bar `i+1` OPEN (no same-bar close lookahead).
+    - Charges FULL round-trip spread + slippage + commission.
+    - Handles weekend/news gaps past SL/TP using bar OPEN fill price.
+    - Conservative SL-before-TP intrabar tie-break.
+    """
+    spec = PAIR_SPECS[symbol]
+    eff_spread_pips = spec.base_spread_pips
+    eff_slip_pips = spec.default_slippage_pips if slippage_pips is None else max(0.0, float(slippage_pips))
+    eff_comm_usd = spec.commission_per_lot_rt if commission_per_lot_rt is None else max(0.0, float(commission_per_lot_rt))
+    pip_val_per_lot = spec.contract_size * spec.pip_size
+    comm_pips = eff_comm_usd / max(pip_val_per_lot, 1e-9)
+    rt_cost_price = (eff_spread_pips + eff_slip_pips + comm_pips) * spec.pip_size
+    half_cost_price = rt_cost_price * 0.5
+
+    horizon = 10
+    label_horizon = 5
+    limitations = [
+        "Simulation-only evaluation; no live orders placed.",
+        "Intrabar OHLC cannot prove exact tick ordering; SL is checked before TP conservatively.",
+        "Fixed spread/slippage assumptions may underestimate rollover or news spikes.",
+        "Requires long real broker histories (1,000+ bars) for statistically meaningful edge claims.",
+    ]
+    if source == "DEMO":
+        limitations.insert(0, "SYNTHETIC DEMO DATA — results are NOT real-market evidence.")
+    elif source == "MARKET" and spec.yahoo_is_proxy:
+        limitations.insert(0, spec.yahoo_proxy_note)
+
+    if df is None or len(df) < MIN_BACKTEST_BARS or _is_flat_series(df):
+        reason = (
+            "Flat price series — backtest aborted."
+            if (df is not None and len(df) > 0 and _is_flat_series(df))
+            else f"Need at least {MIN_BACKTEST_BARS} bars for rolling walk-forward backtest (got {0 if df is None else len(df)})."
+        )
         return {
             "symbol": symbol,
             "timeframe": timeframe,
             "source": source,
-            "error": "Need at least 120 bars for walk-forward backtesting.",
+            "is_synthetic": source == "DEMO",
+            "error": reason,
             "metrics": {},
             "equity_curve": [],
             "trades": [],
             "feature_importance": [],
+            "folds": [],
+            "limitations": limitations,
         }
 
-    closes = ind["close"].astype(float).values
+    ind = compute_indicators(df, symbol)
+    feat = _build_features(ind)
+    y_all = _make_targets(ind, label_horizon)
+    n = len(ind)
+    warmup = 25
+
+    opens = ind["open"].astype(float).values
     highs = ind["high"].astype(float).values
     lows = ind["low"].astype(float).values
+    closes = ind["close"].astype(float).values
     times = ind["time"].astype(int).values
-    atrs = ind["atr"].astype(float).clip(lower=spec.pip_size * 4).values
+    atrs = ind["atr"].astype(float).values
     ema20 = ind["ema20"].astype(float).values
     ema50 = ind["ema50"].astype(float).values
+    ema200 = ind["ema200"].astype(float).values
     rsi = ind["rsi"].astype(float).values
+    macd = ind["macd"].astype(float).values
+    macd_sig = ind["macd_signal"].astype(float).values
+    macd_hist = ind["macd_hist"].astype(float).values
+    adx = ind["adx"].astype(float).values
+    bb_pct = ind["bb_pct"].astype(float).values
+    stoch_k = ind["stoch_rsi_k"].astype(float).values
 
-    # Build target for ML model
-    fwd_ret = (pd.Series(closes).shift(-5) - pd.Series(closes)) / pd.Series(atrs)
-    y = np.where(fwd_ret > 0.45, 2, np.where(fwd_ret < -0.45, 0, 1))
+    # Expanding rolling walk-forward folds across last 50% of history
+    first_oos = int(n * 0.50)
+    last_oos = n - horizon - 2
+    usable_oos = last_oos - first_oos
+    if usable_oos < 30:
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "source": source,
+            "is_synthetic": source == "DEMO",
+            "error": "Insufficient out-of-sample bars after purge gap.",
+            "metrics": {},
+            "equity_curve": [],
+            "trades": [],
+            "feature_importance": [],
+            "folds": [],
+            "limitations": limitations,
+        }
 
-    # Strict chronological split: train first 55%, walk-forward test remaining 45%
-    train_start = 25
-    split = int(n * 0.55)
-    X_tr = feat.iloc[train_start:split][FEATURE_COLS].values
-    y_tr = y[train_start:split]
+    folds = max(2, min(window_folds, usable_oos // 20))
+    fold_size = usable_oos // folds
 
-    scaler = StandardScaler()
-    X_tr_s = scaler.fit_transform(X_tr)
-    rf = RandomForestClassifier(n_estimators=90, max_depth=5, min_samples_leaf=4, random_state=42, n_jobs=1)
-    gb = GradientBoostingClassifier(n_estimators=70, learning_rate=0.055, max_depth=3, random_state=42)
-    rf.fit(X_tr_s, y_tr)
-    gb.fit(X_tr_s, y_tr)
-
-    X_te_s = scaler.transform(feat.iloc[split : n - horizon][FEATURE_COLS].values)
-    probs_all = 0.52 * _expand_proba(rf, X_te_s) + 0.48 * _expand_proba(gb, X_te_s)
-
-    spread_cost = spec.base_spread_pips * spec.pip_size
     trades: List[Dict[str, Any]] = []
     equity = 100.0
     peak = 100.0
     max_dd = 0.0
-    equity_curve = [{"time": int(times[split]), "equity": 100.0}]
+    total_cost_r = 0.0
+    equity_curve = [{"time": int(times[first_oos]), "equity": 100.0}]
+    fold_summaries: List[Dict[str, Any]] = []
+    last_fi: List[Dict[str, Any]] = []
+    all_y_test: List[int] = []
+    all_preds: List[int] = []
 
-    i = split
-    while i < n - horizon - 1:
-        p_idx = i - split
-        p_dn, _, p_up = float(probs_all[p_idx, 0]), float(probs_all[p_idx, 1]), float(probs_all[p_idx, 2])
-        trend_bull = ema20[i] > ema50[i]
-        trend_bear = ema20[i] < ema50[i]
-
-        edge = (p_up - p_dn) * 100.0
-        conf = 48.0 + abs(edge) * 0.65 + (10.0 if (edge > 0 and trend_bull) or (edge < 0 and trend_bear) else 0.0)
-        conf = min(95.0, conf)
-
-        side: Optional[str] = None
-        if conf >= min_confidence and edge > 8.0 and trend_bull and rsi[i] < 72:
-            side = "BUY"
-        elif conf >= min_confidence and edge < -8.0 and trend_bear and rsi[i] > 28:
-            side = "SELL"
-
-        if side is None:
-            i += 1
+    for f_idx in range(folds):
+        oos_start = first_oos + f_idx * fold_size
+        oos_end = last_oos if f_idx == folds - 1 else (oos_start + fold_size)
+        # Strict purge gap: training labels end at least label_horizon bars before oos_start
+        train_end = oos_start - label_horizon
+        if train_end - warmup < 40:
             continue
 
-        entry = closes[i] + (spread_cost * 0.5 if side == "BUY" else -spread_cost * 0.5)
-        risk = atrs[i] * 1.4
-        sl = entry - risk if side == "BUY" else entry + risk
-        tp = entry + risk * rr_target if side == "BUY" else entry - risk * rr_target
+        X_tr = feat.iloc[warmup:train_end][FEATURE_COLS].values
+        y_tr = y_all[warmup:train_end]
+        use_ml = len(np.unique(y_tr)) >= 2
+        fold_model = None
+        if use_ml:
+            scaler, rf, gb, _ = _fit_ensemble(X_tr, y_tr, calibrate=False)
+            fold_model = (scaler, rf, gb)
+            if f_idx == folds - 1:
+                imp = 0.55 * rf.feature_importances_ + 0.45 * gb.feature_importances_
+                last_fi = [
+                    {"feature": FEATURE_LABELS[col], "key": col, "importance": round(float(val) * 100.0, 1)}
+                    for col, val in sorted(zip(FEATURE_COLS, imp), key=lambda x: -x[1])[:8]
+                ]
 
-        outcome = "TIME"
-        exit_price = closes[i + horizon]
-        exit_idx = i + horizon
-        for j in range(i + 1, min(n, i + horizon + 1)):
-            if side == "BUY":
-                if lows[j] <= sl:
-                    outcome = "SL"
-                    exit_price = sl
-                    exit_idx = j
-                    break
-                if highs[j] >= tp:
-                    outcome = "TP"
-                    exit_price = tp
-                    exit_idx = j
-                    break
-            else:
-                if highs[j] >= sl:
-                    outcome = "SL"
-                    exit_price = sl
-                    exit_idx = j
-                    break
-                if lows[j] <= tp:
-                    outcome = "TP"
-                    exit_price = tp
-                    exit_idx = j
-                    break
+        fold_trades = 0
+        i = oos_start
+        while i < oos_end:
+            ml_probs: Optional[Tuple[float, float, float]] = None
+            if fold_model is not None:
+                sc, rf_m, gb_m = fold_model
+                xs = sc.transform(feat.iloc[[i]][FEATURE_COLS].values)
+                p = 0.52 * _expand_proba(rf_m, xs)[0] + 0.48 * _expand_proba(gb_m, xs)[0]
+                ml_probs = (float(p[0]), float(p[1]), float(p[2]))
+                all_y_test.append(int(y_all[i]))
+                all_preds.append(int(np.argmax(p)))
 
-        pnl_price = (exit_price - entry) if side == "BUY" else (entry - exit_price)
-        pnl_r = round(pnl_price / max(risk, 1e-9), 2)
-        # 1% risk per trade equity tracking
-        equity = round(equity * (1.0 + pnl_r * 0.01), 2)
-        peak = max(peak, equity)
-        dd = ((peak - equity) / peak) * 100.0
-        max_dd = max(max_dd, dd)
+            # Trailing-only structure proxy (strictly <= i, zero future peek!)
+            smc_min = {
+                "structure_trend": "BULLISH" if ema20[i] > ema50[i] > ema200[i] else ("BEARISH" if ema20[i] < ema50[i] < ema200[i] else "NEUTRAL"),
+                "structure_events": [],
+                "fvgs": [],
+                "patterns": [],
+            }
+            dec = compute_signal_decision(
+                price=closes[i],
+                ema20=ema20[i],
+                ema50=ema50[i],
+                ema200=ema200[i],
+                ema20_prev3=ema20[max(0, i - 3)],
+                rsi=rsi[i],
+                macd=macd[i],
+                macd_sig=macd_sig[i],
+                macd_hist=macd_hist[i],
+                prev_hist=macd_hist[max(0, i - 1)],
+                adx=adx[i],
+                bb_pct=bb_pct[i],
+                stoch_k=stoch_k[i],
+                smc=smc_min,
+                ml_probs=ml_probs,
+                is_flat=atrs[i] <= 0,
+            )
 
-        equity_curve.append({"time": int(times[exit_idx]), "equity": equity})
-        trades.append(
+            side = dec["side"]
+            if side is None or dec["confidence"] < min_confidence or atrs[i] <= 0:
+                i += 1
+                continue
+
+            # Enter realistically at NEXT bar OPEN (bar i + 1) + half round-trip cost
+            entry_idx = i + 1
+            if entry_idx >= n - 1:
+                break
+            mid_entry = opens[entry_idx]
+            entry = mid_entry + (half_cost_price if side == "BUY" else -half_cost_price)
+            risk = max(atrs[i] * 1.4, spec.pip_size * 4)
+            sl = entry - risk if side == "BUY" else entry + risk
+            tp = entry + risk * rr_target if side == "BUY" else entry - risk * rr_target
+
+            outcome = "TIME"
+            exit_idx = min(n - 1, entry_idx + horizon - 1)
+            raw_exit = closes[exit_idx]
+            for j in range(entry_idx, min(n, entry_idx + horizon)):
+                if side == "BUY":
+                    # Gap fill check at bar open first
+                    if opens[j] <= sl:
+                        outcome, raw_exit, exit_idx = "SL", opens[j], j
+                        break
+                    if opens[j] >= tp:
+                        outcome, raw_exit, exit_idx = "TP", opens[j], j
+                        break
+                    # Conservative intrabar check: SL before TP
+                    if lows[j] <= sl:
+                        outcome, raw_exit, exit_idx = "SL", sl, j
+                        break
+                    if highs[j] >= tp:
+                        outcome, raw_exit, exit_idx = "TP", tp, j
+                        break
+                else:
+                    if opens[j] >= sl:
+                        outcome, raw_exit, exit_idx = "SL", opens[j], j
+                        break
+                    if opens[j] <= tp:
+                        outcome, raw_exit, exit_idx = "TP", opens[j], j
+                        break
+                    if highs[j] >= sl:
+                        outcome, raw_exit, exit_idx = "SL", sl, j
+                        break
+                    if lows[j] <= tp:
+                        outcome, raw_exit, exit_idx = "TP", tp, j
+                        break
+
+            # Full exit-side half round-trip cost (so total deducted == spread + slippage + commission)
+            exit_price = raw_exit - half_cost_price if side == "BUY" else raw_exit + half_cost_price
+            pnl_price = (exit_price - entry) if side == "BUY" else (entry - exit_price)
+            pnl_r = round(pnl_price / max(risk, 1e-9), 2)
+            cost_r = rt_cost_price / max(risk, 1e-9)
+            total_cost_r += cost_r
+
+            equity = round(equity * (1.0 + pnl_r * 0.01), 2)
+            peak = max(peak, equity)
+            dd = ((peak - equity) / peak) * 100.0
+            max_dd = max(max_dd, dd)
+
+            equity_curve.append({"time": int(times[exit_idx]), "equity": equity})
+            trades.append(
+                {
+                    "id": len(trades) + 1,
+                    "fold": f_idx + 1,
+                    "side": side,
+                    "entry_time": int(times[entry_idx]),
+                    "exit_time": int(times[exit_idx]),
+                    "entry": round(float(entry), spec.digits),
+                    "sl": round(float(sl), spec.digits),
+                    "tp": round(float(tp), spec.digits),
+                    "exit": round(float(exit_price), spec.digits),
+                    "outcome": outcome,
+                    "pnl_r": pnl_r,
+                    "cost_r": round(cost_r, 3),
+                    "confidence": dec["confidence"],
+                }
+            )
+            fold_trades += 1
+            i = exit_idx + 1  # non-overlapping positions
+
+        fold_summaries.append(
             {
-                "id": len(trades) + 1,
-                "side": side,
-                "entry_time": int(times[i]),
-                "exit_time": int(times[exit_idx]),
-                "entry": round(float(entry), spec.digits),
-                "sl": round(float(sl), spec.digits),
-                "tp": round(float(tp), spec.digits),
-                "exit": round(float(exit_price), spec.digits),
-                "outcome": outcome,
-                "pnl_r": pnl_r,
-                "confidence": round(conf, 1),
+                "fold": f_idx + 1,
+                "train_bars": int(train_end - warmup),
+                "purge_gap": label_horizon,
+                "test_bars": int(oos_end - oos_start),
+                "ml_used": use_ml,
+                "trades": fold_trades,
             }
         )
-        i = exit_idx + 1  # non-overlapping clean setups
 
     total = len(trades)
     wins = [t for t in trades if t["pnl_r"] > 0]
@@ -649,23 +934,29 @@ def run_walk_forward_backtest(
     gross_win = sum(t["pnl_r"] for t in wins)
     gross_loss = abs(sum(t["pnl_r"] for t in losses))
     win_rate = (len(wins) / total * 100.0) if total else 0.0
-    pf = (gross_win / gross_loss) if gross_loss > 0 else (gross_win if gross_win > 0 else 0.0)
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (round(gross_win, 2) if gross_win > 0 else 0.0)
     avg_r = (sum(t["pnl_r"] for t in trades) / total) if total else 0.0
-    r_arr = np.array([t["pnl_r"] for t in trades]) if total else np.array([0.0])
-    sharpe = float((r_arr.mean() / (r_arr.std() + 1e-6)) * math.sqrt(max(1, total))) if total > 2 else 0.0
 
-    imp = 0.55 * rf.feature_importances_ + 0.45 * gb.feature_importances_
-    fi_list = [
-        {"feature": FEATURE_LABELS[col], "key": col, "importance": round(float(val) * 100.0, 1)}
-        for col, val in sorted(zip(FEATURE_COLS, imp), key=lambda x: -x[1])[:8]
-    ]
+    bh_ret = ((closes[last_oos] / max(closes[first_oos], 1e-9)) - 1.0) * 100.0
+    ml_oos_acc = (
+        round(float(np.mean(np.array(all_preds) == np.array(all_y_test))) * 100.0, 1)
+        if all_y_test
+        else None
+    )
 
     return {
         "symbol": symbol,
         "timeframe": timeframe,
         "source": source,
+        "is_synthetic": source == "DEMO",
         "rr_target": rr_target,
         "min_confidence": min_confidence,
+        "costs": {
+            "spread_pips": eff_spread_pips,
+            "slippage_pips": eff_slip_pips,
+            "commission_per_lot_rt": eff_comm_usd,
+            "total_cost_r": round(total_cost_r, 2),
+        },
         "metrics": {
             "total_trades": int(total),
             "win_rate": round(float(win_rate), 1),
@@ -673,9 +964,12 @@ def run_walk_forward_backtest(
             "expected_r": round(float(avg_r), 2),
             "total_return_pct": round(float(equity - 100.0), 2),
             "max_drawdown_pct": round(float(max_dd), 2),
-            "sharpe_proxy": round(float(sharpe), 2),
+            "baseline_buy_hold_pct": round(float(bh_ret), 2),
+            "ml_oos_accuracy": ml_oos_acc,
         },
+        "folds": fold_summaries,
         "equity_curve": equity_curve,
-        "trades": trades[-30:][::-1],
-        "feature_importance": fi_list,
+        "trades": trades[-40:][::-1],
+        "feature_importance": last_fi,
+        "limitations": limitations,
     }

@@ -38,6 +38,8 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const lastBarRef = useRef<Bar | null>(null);
+  const rangeKeyRef = useRef<string | null>(null);
+  const savedRangeRef = useRef<{ from: number; to: number } | null>(null);
   const [hoverBar, setHoverBar] = useState<Bar | null>(null);
 
   const isDark = theme === 'dark';
@@ -249,8 +251,8 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
       }
     }
 
-    // Signal Plan Lines (Entry / SL / TP1 / TP2)
-    if (overlays.signal) {
+    // Signal Plan Lines (ONLY when trade_plan exists — never for NEUTRAL!)
+    if (overlays.signal && analysis.trade_plan) {
       const tp = analysis.trade_plan;
       candleSeries.createPriceLine({
         price: tp.entry,
@@ -319,14 +321,22 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
       dnCone.setData(analysis.forecast_path.map((p) => ({ time: p.time as Time, value: p.lower })));
     }
 
-    // Fit recent 110 bars nicely so candles look crisp & readable immediately
+    // Preserve user zoom/scroll when refreshing the same symbol & timeframe; fit only on symbol/timeframe change
     const totalBars = bars.length;
-    if (totalBars > 10) {
+    const rangeKey = `${analysis.symbol}:${analysis.timeframe}`;
+    if (rangeKeyRef.current === rangeKey && savedRangeRef.current) {
+      chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
+    } else if (totalBars > 10) {
       chart.timeScale().setVisibleLogicalRange({
         from: Math.max(0, totalBars - 105),
         to: totalBars + (overlays.forecast ? 8 : 3),
       });
     }
+    rangeKeyRef.current = rangeKey;
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (range) savedRangeRef.current = { from: range.from, to: range.to };
+    });
 
     // Crosshair HUD readout
     const barByTime = new Map<number, Bar>(bars.map((b) => [b.time, b]));
@@ -390,7 +400,7 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
     <div className="relative w-full h-full min-h-[340px]">
       {/* Floating clean OHLC HUD */}
       {activeBar && (
-        <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)]/80 backdrop-blur-md border border-[var(--border-subtle)]">
+        <div className="pointer-events-none absolute top-3 left-3 z-10 max-w-[calc(100%-70px)] sm:max-w-[calc(100%-190px)] flex flex-wrap items-center gap-x-2.5 sm:gap-x-3 gap-y-0.5 sm:gap-y-1 text-[10px] sm:text-[11px] font-mono-num px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg bg-[var(--bg-surface)]/80 backdrop-blur-md border border-[var(--border-subtle)]">
           <span className="font-semibold text-[var(--text-primary)]">{analysis.symbol}</span>
           <span className="text-[var(--text-muted)]">{analysis.timeframe}</span>
           <span>

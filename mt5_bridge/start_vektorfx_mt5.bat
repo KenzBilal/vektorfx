@@ -1,45 +1,43 @@
 @echo off
 setlocal
-title VektorFX MT5 Live Launcher
+title VektorFX MT5 Local Read-Only Launcher
 
 echo ========================================================
-echo   VektorFX - Live MetaTrader 5 Bridge Launcher (Windows)
+echo   VektorFX - Local MetaTrader 5 Bridge Launcher (Windows)
 echo   Read-only stream for AUDUSD, EURUSD, GBPUSD, NZDUSD, XAUUSD
 echo ========================================================
 echo.
 
 cd /d "%~dp0\.."
 
+if "%VEKTORFX_BRIDGE_KEY%"=="" (
+    echo [SECURITY] VEKTORFX_BRIDGE_KEY is not set.
+    echo Localhost-only dev mode will be used ^(127.0.0.1:8000^).
+    echo NEVER expose this port through a tunnel without setting:
+    echo   VEKTORFX_BRIDGE_KEY, VEKTORFX_ADMIN_TOKEN, VEKTORFX_READ_TOKEN
+    set VEKTORFX_DEV_INSECURE=1
+    echo.
+)
+
 if not exist "backend\.venv\Scripts\python.exe" (
-    echo [1/4] Creating Python virtual environment...
+    echo [1/3] Creating Python virtual environment...
     python -m venv backend\.venv
     backend\.venv\Scripts\pip install --upgrade pip
     backend\.venv\Scripts\pip install -r backend\requirements.txt MetaTrader5
 ) else (
-    echo [1/4] Virtual environment found.
+    echo [1/3] Virtual environment found.
 )
 
-echo [2/4] Starting VektorFX FastAPI backend on port 8000...
-start "VektorFX Backend" cmd /k "cd /d %cd%\backend && .venv\Scripts\uvicorn app.main:app --host 0.0.0.0 --port 8000"
+echo [2/3] Starting VektorFX FastAPI backend on 127.0.0.1:8000 (loopback only)...
+start "VektorFX Backend" cmd /k "cd /d %cd%\backend && .venv\Scripts\uvicorn app.main:app --host 127.0.0.1 --port 8000"
 timeout /t 3 /nobreak >nul
 
-echo [3/4] Starting MetaTrader 5 read-only connector...
-echo       (Uses whichever account is currently logged into MT5 terminal.)
+echo [3/3] Starting MetaTrader 5 read-only connector...
+echo       (Uses whichever account is already logged into MT5 terminal.)
 start "VektorFX MT5 Connector" cmd /k "cd /d %cd% && backend\.venv\Scripts\python mt5_bridge\mt5_windows_connector.py --url http://127.0.0.1:8000"
 
-echo [4/4] Checking for Cloudflare Tunnel (cloudflared)...
-where cloudflared >nul 2>nul
-if %errorlevel%==0 (
-    echo Starting free HTTPS tunnel for https://vektorfx.vercel.app ...
-    echo Copy the https://*.trycloudflare.com URL printed below into MT5 Bridge tab on Vercel!
-    cloudflared tunnel --url http://127.0.0.1:8000
-) else (
-    echo.
-    echo cloudflared is not installed yet. Run this once in PowerShell:
-    echo   winget install Cloudflare.cloudflared
-    echo Then run:
-    echo   cloudflared tunnel --url http://127.0.0.1:8000
-    echo Copy the https://*.trycloudflare.com URL into https://vektorfx.vercel.app ^> MT5 Bridge!
-    echo.
-    pause
-)
+echo.
+echo Running locally at http://127.0.0.1:8000 (UI dev server: http://127.0.0.1:5173).
+echo To connect a remote frontend, configure HTTPS + auth tokens per docs\DEPLOYMENT.md.
+echo Automatic unauthenticated cloudflared tunneling is intentionally disabled.
+pause
