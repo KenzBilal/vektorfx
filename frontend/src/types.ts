@@ -12,14 +12,14 @@ export interface FreshnessInfo {
   last_quote_at: number | null;
   last_candle_at: number | null;
   last_closed_candle_at: number | null;
-  broker_symbol: string;
+  broker_symbol: string | null;
   instrument_note: string | null;
   error: string | null;
 }
 
 export interface Quote {
   symbol: PairSymbol;
-  broker_symbol?: string;
+  broker_symbol?: string | null;
   bid: number | null;
   ask: number | null;
   mid: number | null;
@@ -421,16 +421,16 @@ export interface MT5Status {
   last_seen: number | null;
   seconds_ago: number | null;
   stale_after_sec?: number;
-  utc_offset_sec?: number;
+  utc_offset_sec?: number | null;
   ticks_received: number;
   bars_received: number;
-  broker: string;
-  account: string;
-  client: string;
+  broker?: string;
+  account?: string;
+  client?: string;
   pairs: Record<
     string,
     {
-      broker_symbol?: string;
+      broker_symbol?: string | null;
       timeframes: string[];
       bars_count: Record<string, number>;
       last_candle_at?: Record<string, number>;
@@ -441,7 +441,7 @@ export interface MT5Status {
       is_stale?: boolean;
     }
   >;
-  csv_loaded: Record<string, string[]>;
+  csv_loaded?: Record<string, string[]>;
 }
 
 export interface AppSettings {

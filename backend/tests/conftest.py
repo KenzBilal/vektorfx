@@ -32,5 +32,7 @@ def clean_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "VEKTORFX_DEV_INSECURE",
         "VEKTORFX_PUBLIC_READ_ONLY",
         "VEKTORFX_ALLOWED_ORIGINS",
+        "VEKTORFX_WORKSPACE_ID",
+        "VEKTORFX_SPOOL_DIR",
     ):
         monkeypatch.delenv(var, raising=False)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import re
 import socket
 import threading
 import time
@@ -58,7 +59,7 @@ def get_bridge_key() -> str:
 
 
 def is_insecure_dev() -> bool:
-    return env_bool("VEKTORFX_DEV_INSECURE", default=False)
+    return env_bool("VEKTORFX_DEV_INSECURE") and not (get_admin_token() or get_read_token() or get_bridge_key())
 
 
 def _const_eq(provided: str, expected: str) -> bool:
@@ -85,18 +86,20 @@ def is_loopback_client(request: Request) -> bool:
 
 
 def get_workspace_id(request: Request) -> str:
-    raw = request.headers.get("X-Workspace-Id", "default").strip().lower()
-    if not raw:
-        return "default"
-    cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in ("-", "_"))[:48]
-    if not cleaned:
+    values = request.headers.getlist("X-Workspace-Id")
+    workspace = values[0] if values else os.environ.get("VEKTORFX_WORKSPACE_ID", "default")
+    if len(values) > 1 or not re.fullmatch(r"[a-z0-9_-]{1,48}", workspace):
         raise HTTPException(status_code=400, detail="Invalid X-Workspace-Id header.")
-    return cleaned
+    return workspace
 
 
 def require_bridge_auth(request: Request) -> None:
+    if os.environ.get("VEKTORFX_SPOOL_DIR"):
+        raise HTTPException(status_code=403, detail="File spool is the exclusive MT5 input.")
     expected = get_bridge_key()
     if expected:
+        if expected in (get_admin_token(), get_read_token()):
+            raise HTTPException(status_code=403, detail="Configure distinct tokens.")
         provided = request.headers.get("X-API-Key", "").strip() or extract_bearer_or_header(request)
         if not _const_eq(provided, expected):
             raise HTTPException(status_code=401, detail="Invalid or missing MT5 bridge API key.")
@@ -110,8 +113,14 @@ def require_bridge_auth(request: Request) -> None:
 
 
 def require_admin_auth(request: Request) -> None:
+    # The header can select only the workspace bound to this server's admin.
+    workspace = os.environ.get("VEKTORFX_WORKSPACE_ID", "default")
+    if get_workspace_id(request) != workspace:
+        raise HTTPException(status_code=403, detail="Workspace not authorized.")
     expected = get_admin_token()
     if expected:
+        if expected in (get_bridge_key(), get_read_token()):
+            raise HTTPException(status_code=403, detail="Configure distinct tokens.")
         provided = extract_bearer_or_header(request, "X-Admin-Token")
         if not _const_eq(provided, expected):
             raise HTTPException(status_code=401, detail="Invalid or missing admin token.")

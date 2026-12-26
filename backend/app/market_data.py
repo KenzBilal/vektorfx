@@ -55,7 +55,7 @@ def is_fx_market_closed_utc(ts: Optional[float] = None) -> bool:
 
 
 def validate_ohlcv_rows(
-    df: pd.DataFrame, symbol: str, min_rows: int = 1
+    df: pd.DataFrame, symbol: str, min_rows: int = 1, *, exact: bool = False
 ) -> Tuple[pd.DataFrame, Dict[str, int]]:
     """Validates OHLCV rows, drops invalid/duplicate rows, sorts chronologically."""
     spec = PAIR_SPECS[symbol]
@@ -89,15 +89,22 @@ def validate_ohlcv_rows(
         & (work["low"] <= np.minimum(work["open"], work["close"]) + spec.point_size * 0.5)
     )
 
+    if exact:
+        ohlc_mask = (
+            (work["high"] >= np.maximum(work["open"], work["close"]))
+            & (work["low"] <= np.minimum(work["open"], work["close"]))
+            & (work["volume"] <= 2**53 - 1)
+        )
     valid_mask = finite_mask & positive_mask & ohlc_mask
     stats["dropped_invalid"] = int((~valid_mask).sum())
     work = work.loc[valid_mask].copy()
 
-    # Clamp micro rounding tolerance so high >= max(o,c) and low <= min(o,c) strictly
-    work["high"] = np.maximum.reduce([work["high"], work["open"], work["close"]]).round(spec.digits)
-    work["low"] = np.minimum.reduce([work["low"], work["open"], work["close"]]).round(spec.digits)
-    work["open"] = work["open"].round(spec.digits)
-    work["close"] = work["close"].round(spec.digits)
+    if not exact:
+        # Clamp micro rounding tolerance so high >= max(o,c) and low <= min(o,c) strictly
+        work["high"] = np.maximum.reduce([work["high"], work["open"], work["close"]]).round(spec.digits)
+        work["low"] = np.minimum.reduce([work["low"], work["open"], work["close"]]).round(spec.digits)
+        work["open"] = work["open"].round(spec.digits)
+        work["close"] = work["close"].round(spec.digits)
     work["time"] = work["time"].astype("int64")
     work["volume"] = work["volume"].astype("int64")
 
@@ -156,12 +163,11 @@ class MarketDataHub:
         self._quotes: Dict[str, Dict[str, Any]] = {}
         self._mt5_quotes: Dict[str, Dict[str, Any]] = {}
         self._mt5_last_seen: Optional[float] = None
+        self._spool_pairs = None
+        self._spool_history = {}
         self._mt5_tick_count: int = 0
         self._mt5_bar_count: int = 0
-        self._mt5_account_label: str = ""
-        self._mt5_broker: str = ""
-        self._mt5_source_client: str = ""
-        self._mt5_utc_offset_sec: int = 0
+        self._mt5_utc_offset_sec: Optional[int] = None
 
         # Non-identical entropy seed per instance unless explicitly provided (for deterministic tests)
         self._demo_seed = demo_seed if demo_seed is not None else secrets.randbits(32)
@@ -191,7 +197,14 @@ class MarketDataHub:
                         continue
                     df = pd.DataFrame(rows)[["time", "open", "high", "low", "close", "volume"]]
                     if src == "MT5":
-                        self._mt5_bars.setdefault(sym, {})[tf] = df.sort_values("time").reset_index(drop=True)
+                        # Legacy DBs may include forming bars and multiple aliases.
+                        alias = broker_syms.get(sym, sym)
+                        df = df.loc[[r["broker_symbol"] in ("", alias) for r in rows]]
+                        df = df[df.time + TIMEFRAME_SECONDS[tf] <= time.time()]
+                        df, _ = validate_ohlcv_rows(df, sym, min_rows=0, exact=True)
+                        if df.empty:
+                            continue
+                        self._mt5_bars.setdefault(sym, {})[tf] = df
                         if sym in broker_syms:
                             self._mt5_broker_symbols[sym] = broker_syms[sym]
                     elif src == "CSV":
@@ -372,9 +385,36 @@ class MarketDataHub:
     # MT5 Live Bridge Ingestion (UTC normalized, validated, persisted)
     # ------------------------------------------------------------------
     def _normalize_mt5_time(self, raw_ts: int, server_utc_offset_sec: Optional[int]) -> int:
-        offset = self._mt5_utc_offset_sec if server_utc_offset_sec is None else int(server_utc_offset_sec)
-        # Subtract broker server offset from UTC (e.g. UTC+2 server => -7200)
-        return int(raw_ts) - offset
+        # A missing v1 offset means UTC, independent of any preceding packet.
+        ts = int(raw_ts) - (server_utc_offset_sec or 0)
+        if not 1_000_000_000 < ts <= time.time() + 3:
+            raise ValueError("Expected Unix seconds, not a future timestamp.")
+        return ts
+
+    def _check_alias(self, sym: str, alias: str) -> None:
+        if self._mt5_broker_symbols.get(sym, alias) != alias:
+            raise ValueError(f"Broker symbol changed for {sym}. Use a separate database for a different feed.")
+
+    def set_spool_state(self, state, quotes, histories=None):
+        with self._lock:
+            self._spool_pairs = set(quotes) if state == "connected" else set()
+            self._spool_history = {
+                key: history["exported_at"] for key, history in (histories or {}).items()
+                if history["state"] == "available"
+            }
+
+    def _stale(self, q, now):
+        if not q or now - q["updated_at"] > config.STALE_QUOTE_SEC:
+            return True
+        return self._spool_pairs is not None and (
+            q["symbol"] not in self._spool_pairs or now - q["exported_at"] > 12
+            or now - q["updated_at"] > 30
+        )
+
+    @staticmethod
+    def _closed(q, fallback):
+        session = q.get("session") if q else None
+        return session == "closed" if session in ("open", "closed") else fallback
 
     def ingest_mt5_tick(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         sym = str(payload.get("symbol", "")).upper().strip()
@@ -383,7 +423,7 @@ class MarketDataHub:
         spec = PAIR_SPECS[sym]
         bid = float(payload["bid"])
         ask = float(payload["ask"])
-        if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0 or ask <= 0 or ask < bid:
+        if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0 or ask >= 1e9 or ask < bid:
             raise ValueError(f"Invalid tick prices for {sym}: bid={bid}, ask={ask}")
 
         offset_in = payload.get("server_utc_offset_sec")
@@ -394,35 +434,26 @@ class MarketDataHub:
         else:
             offset_val = None
 
-        raw_ts = int(payload.get("time") or time.time())
-        ts_utc = self._normalize_mt5_time(raw_ts, offset_val)
         now = time.time()
+        ts_utc = self._normalize_mt5_time(payload["time"], offset_val) if payload.get("time") is not None else int(now)
+        alias = payload.get("broker_symbol") or sym
         mid = (bid + ask) / 2.0
         spread_pips = round((ask - bid) / spec.pip_size, 1)
 
         with self._lock:
-            if offset_val is not None:
-                self._mt5_utc_offset_sec = offset_val
-            self._mt5_last_seen = now
-            self._mt5_tick_count += 1
-            if payload.get("broker"):
-                self._mt5_broker = str(payload["broker"])[:80]
-            if payload.get("account"):
-                self._mt5_account_label = str(payload["account"])[:40]
-            if payload.get("client"):
-                self._mt5_source_client = str(payload["client"])[:40]
-            if payload.get("broker_symbol"):
-                self._mt5_broker_symbols[sym] = str(payload["broker_symbol"])[:40]
-
+            self._check_alias(sym, alias)
             prev_q = self._mt5_quotes.get(sym)
-            # Ignore stale out-of-order ticks older than last seen tick timestamp
-            if prev_q and ts_utc < int(prev_q.get("updated_at", 0)):
-                return dict(prev_q)
-
+            if prev_q and ts_utc < prev_q["updated_at"]:
+                raise ValueError(f"Out-of-order tick for {sym}.")
+            self._mt5_utc_offset_sec = offset_val
+            self._mt5_last_seen = payload.get("exported_at", now)
+            if not prev_q or (ts_utc, bid, ask) != (prev_q["updated_at"], prev_q["bid"], prev_q["ask"]):
+                self._mt5_tick_count += 1
+            self._mt5_broker_symbols[sym] = alias
             prev_day_close = prev_q.get("prev_day_close", mid) if prev_q else mid
             mt5_d1 = self._mt5_bars.get(sym, {}).get("D1")
-            if mt5_d1 is not None and len(mt5_d1) >= 2:
-                prev_day_close = float(mt5_d1.iloc[-2]["close"])
+            if mt5_d1 is not None and len(mt5_d1) >= 1:
+                prev_day_close = float(mt5_d1.iloc[-1]["close"])
 
             mt5_h1 = self._mt5_bars.get(sym, {}).get("H1")
             h24 = float(mt5_h1.tail(24)["high"].max()) if mt5_h1 is not None and len(mt5_h1) else mid
@@ -430,9 +461,9 @@ class MarketDataHub:
 
             quote = {
                 "symbol": sym,
-                "broker_symbol": self._mt5_broker_symbols.get(sym, sym),
-                "bid": round(bid, spec.digits),
-                "ask": round(ask, spec.digits),
+                "broker_symbol": self._mt5_broker_symbols.get(sym),
+                "bid": bid,
+                "ask": ask,
                 "mid": round(mid, spec.digits),
                 "spread_pips": max(0.0, spread_pips),
                 "change_pct": round(((mid - prev_day_close) / max(prev_day_close, 1e-9)) * 100.0, 3),
@@ -440,40 +471,17 @@ class MarketDataHub:
                 "low_24h": round(min(l24, mid), spec.digits),
                 "updated_at": ts_utc,
                 "received_at": int(now),
+                "exported_at": payload.get("exported_at", int(now)),
+                "session": payload.get("session"),
                 "source": "MT5",
                 "is_synthetic": False,
-                "is_stale": False,
+                "is_stale": now - ts_utc > config.STALE_QUOTE_SEC,
                 "market_closed": is_fx_market_closed_utc(now),
                 "prev_day_close": prev_day_close,
             }
             self._mt5_quotes[sym] = quote
 
-            for tf, df in self._mt5_bars.get(sym, {}).items():
-                if df is None or df.empty:
-                    continue
-                tf_sec = TIMEFRAME_SECONDS[tf]
-                bucket = (ts_utc // tf_sec) * tf_sec
-                last_time = int(df.iloc[-1]["time"])
-                if bucket > last_time:
-                    new_row = pd.DataFrame(
-                        [
-                            {
-                                "time": bucket,
-                                "open": round(mid, spec.digits),
-                                "high": round(mid, spec.digits),
-                                "low": round(mid, spec.digits),
-                                "close": round(mid, spec.digits),
-                                "volume": int(max(0, int(payload.get("volume", 1) or 1))),
-                            }
-                        ]
-                    )
-                    self._mt5_bars[sym][tf] = pd.concat([df, new_row], ignore_index=True).tail(2500).reset_index(drop=True)
-                elif bucket == last_time:
-                    idx = df.index[-1]
-                    df.at[idx, "close"] = round(mid, spec.digits)
-                    df.at[idx, "high"] = round(max(float(df.at[idx, "high"]), mid), spec.digits)
-                    df.at[idx, "low"] = round(min(float(df.at[idx, "low"]), mid), spec.digits)
-                    df.at[idx, "volume"] = int(df.at[idx, "volume"]) + max(0, int(payload.get("volume", 1) or 1))
+            # Ticks never rewrite a closed broker candle or create mid-price bars.
             return {k: v for k, v in quote.items() if k != "prev_day_close"}
 
     def ingest_mt5_bars(
@@ -500,6 +508,8 @@ class MarketDataHub:
         for b in bars:
             t_raw = int(b["time"])
             t_utc = self._normalize_mt5_time(t_raw, offset_val)
+            if not is_bar_closed(t_utc, tf):
+                raise ValueError(f"Forming {tf} bar.")
             raw_rows.append(
                 {
                     "time": t_utc,
@@ -507,24 +517,19 @@ class MarketDataHub:
                     "high": b["high"],
                     "low": b["low"],
                     "close": b["close"],
-                    "volume": b.get("volume", b.get("tick_volume", 0)) or 0,
+                    "volume": b.get("volume") or b.get("tick_volume") or 0,
                 }
             )
-        new_df, stats = validate_ohlcv_rows(pd.DataFrame(raw_rows), sym, min_rows=1)
+        new_df, stats = validate_ohlcv_rows(pd.DataFrame(raw_rows), sym, min_rows=1, exact=True)
+        if stats["dropped_invalid"]:
+            raise ValueError("Invalid MT5 OHLCV rows.")
         broker_sym = str((meta or {}).get("broker_symbol") or sym)[:40]
 
         with self._lock:
-            if offset_val is not None:
-                self._mt5_utc_offset_sec = offset_val
-            self._mt5_last_seen = time.time()
+            self._check_alias(sym, broker_sym)
+            persist_bars("MT5", sym, tf, new_df, broker_symbol=broker_sym)
+            self._mt5_utc_offset_sec = offset_val
             self._mt5_bar_count += len(new_df)
-            if meta:
-                if meta.get("broker"):
-                    self._mt5_broker = str(meta["broker"])[:80]
-                if meta.get("account"):
-                    self._mt5_account_label = str(meta["account"])[:40]
-                if meta.get("client"):
-                    self._mt5_source_client = str(meta["client"])[:40]
             self._mt5_broker_symbols[sym] = broker_sym
 
             existing = self._mt5_bars.setdefault(sym, {}).get(tf)
@@ -539,34 +544,6 @@ class MarketDataHub:
             else:
                 merged = new_df.tail(2500).reset_index(drop=True)
             self._mt5_bars[sym][tf] = merged
-
-            if sym not in self._mt5_quotes and not merged.empty:
-                last = merged.iloc[-1]
-                spec = PAIR_SPECS[sym]
-                mid = float(last["close"])
-                half = (spec.base_spread_pips * spec.pip_size) / 2.0
-                self._mt5_quotes[sym] = {
-                    "symbol": sym,
-                    "broker_symbol": broker_sym,
-                    "bid": round(mid - half, spec.digits),
-                    "ask": round(mid + half, spec.digits),
-                    "mid": round(mid, spec.digits),
-                    "spread_pips": spec.base_spread_pips,
-                    "change_pct": 0.0,
-                    "high_24h": round(float(merged.tail(24)["high"].max()), spec.digits),
-                    "low_24h": round(float(merged.tail(24)["low"].min()), spec.digits),
-                    "updated_at": int(last["time"]),
-                    "received_at": int(time.time()),
-                    "source": "MT5",
-                    "is_synthetic": False,
-                    "is_stale": True,
-                    "market_closed": is_fx_market_closed_utc(),
-                }
-
-        try:
-            persist_bars("MT5", sym, tf, new_df, broker_symbol=broker_sym)
-        except Exception as exc:
-            logger.warning("Failed persisting MT5 bars (%s %s): %s", sym, tf, exc)
 
         return {"ingested": int(len(new_df)), "stats": stats, "broker_symbol": broker_sym}
 
@@ -745,13 +722,15 @@ class MarketDataHub:
 
         q = self._mt5_quotes.get(symbol) if source == "MT5" else (self._quotes.get(symbol) if source == "DEMO" else None)
         last_quote_at = int(q["updated_at"]) if q else None
-        recv_at = int(q.get("received_at", q["updated_at"])) if q else None
 
         stale_after = TIMEFRAME_SECONDS[timeframe] * config.STALE_BAR_MULT
         if source == "MT5":
-            quote_stale = recv_at is None or (now - recv_at) > config.STALE_QUOTE_SEC
+            closed_mkt = self._closed(q, closed_mkt)
+            quote_stale = self._stale(q, now)
             bar_stale = last_candle_at is None or (now - last_candle_at) > stale_after
-            is_stale = (quote_stale or bar_stale) and not closed_mkt
+            if self._spool_pairs is not None:
+                bar_stale |= now - self._spool_history.get((symbol, timeframe), 0) > 60
+            is_stale = quote_stale or bar_stale
         elif source == "MARKET":
             is_stale = last_candle_at is None or (now - last_candle_at) > stale_after
         else:
@@ -771,7 +750,7 @@ class MarketDataHub:
             "last_quote_at": last_quote_at,
             "last_candle_at": last_candle_at,
             "last_closed_candle_at": last_closed_at,
-            "broker_symbol": self._mt5_broker_symbols.get(symbol, symbol) if source == "MT5" else (spec.yahoo_ticker if source == "MARKET" else symbol),
+            "broker_symbol": self._mt5_broker_symbols.get(symbol) if source == "MT5" else (spec.yahoo_ticker if source == "MARKET" else symbol),
             "instrument_note": instrument_note,
             "error": error,
         }
@@ -796,8 +775,8 @@ class MarketDataHub:
                         sym, tf, "CSV", None, error=f"No CSV uploaded for {sym} {tf}."
                     )
                 out = csv_df.tail(limit).copy().reset_index(drop=True)
-            if closed_only and len(out) >= 2 and not is_bar_closed(int(out.iloc[-1]["time"]), tf):
-                out = out.iloc[:-1].reset_index(drop=True)
+            if closed_only:
+                out = out[out.time + TIMEFRAME_SECONDS[tf] <= time.time()].reset_index(drop=True)
             return out, "CSV", self._build_freshness(sym, tf, "CSV", out)
 
         if self.data_mode == "MT5":
@@ -809,8 +788,8 @@ class MarketDataHub:
                         error=f"No live MT5 history received yet for {sym} {tf}. Connect bridge or switch mode.",
                     )
                 out = mt5_df.tail(limit).copy().reset_index(drop=True)
-            if closed_only and len(out) >= 2 and not is_bar_closed(int(out.iloc[-1]["time"]), tf):
-                out = out.iloc[:-1].reset_index(drop=True)
+            if closed_only:
+                out = out[out.time + TIMEFRAME_SECONDS[tf] <= time.time()].reset_index(drop=True)
             return out, "MT5", self._build_freshness(sym, tf, "MT5", out)
 
         if self.data_mode == "MARKET":
@@ -820,8 +799,8 @@ class MarketDataHub:
                     err = self._market_errors.get((sym, tf), "Third-party market feed unavailable.")
                 return None, "MARKET", self._build_freshness(sym, tf, "MARKET", None, error=err)
             out = mkt_df.tail(limit).copy().reset_index(drop=True)
-            if closed_only and len(out) >= 2 and not is_bar_closed(int(out.iloc[-1]["time"]), tf):
-                out = out.iloc[:-1].reset_index(drop=True)
+            if closed_only:
+                out = out[out.time + TIMEFRAME_SECONDS[tf] <= time.time()].reset_index(drop=True)
             return out, "MARKET", self._build_freshness(sym, tf, "MARKET", out)
 
         # Explicit synthetic DEMO mode only
@@ -863,7 +842,7 @@ class MarketDataHub:
                         out.append(
                             {
                                 "symbol": sym,
-                                "broker_symbol": self._mt5_broker_symbols.get(sym, sym),
+                                "broker_symbol": self._mt5_broker_symbols.get(sym),
                                 "bid": None,
                                 "ask": None,
                                 "mid": None,
@@ -882,9 +861,8 @@ class MarketDataHub:
                     else:
                         q = dict(raw_q)
                         q.pop("prev_day_close", None)
-                        recv = int(q.get("received_at", q["updated_at"]))
-                        q["is_stale"] = (now - recv) > config.STALE_QUOTE_SEC and not closed_mkt
-                        q["market_closed"] = closed_mkt
+                        q["is_stale"] = self._stale(q, now)
+                        q["market_closed"] = self._closed(q, closed_mkt)
                         out.append(q)
                 elif self.data_mode == "MARKET":
                     mdf = self._market_bars.get(sym, {}).get("H1")
@@ -948,16 +926,15 @@ class MarketDataHub:
         now = time.time()
         closed_mkt = is_fx_market_closed_utc(now)
         with self._lock:
-            secs_ago = round(now - self._mt5_last_seen, 1) if self._mt5_last_seen else None
+            secs_ago = max(0, round(now - self._mt5_last_seen, 1)) if self._mt5_last_seen else None
             connected = self._mt5_last_seen is not None and (now - self._mt5_last_seen) <= config.STALE_QUOTE_SEC
             per_pair = {}
             for sym in PAIRS:
                 tfs = list(self._mt5_bars.get(sym, {}).keys())
                 q = self._mt5_quotes.get(sym)
-                last_recv = int(q.get("received_at", q["updated_at"])) if q else None
-                stale = last_recv is None or (now - last_recv) > config.STALE_QUOTE_SEC
+                stale = self._stale(q, now)
                 per_pair[sym] = {
-                    "broker_symbol": self._mt5_broker_symbols.get(sym, sym),
+                    "broker_symbol": self._mt5_broker_symbols.get(sym),
                     "timeframes": tfs,
                     "bars_count": {tf: int(len(self._mt5_bars[sym][tf])) for tf in tfs},
                     "last_candle_at": {tf: int(self._mt5_bars[sym][tf].iloc[-1]["time"]) for tf in tfs if len(self._mt5_bars[sym][tf])},
@@ -965,23 +942,20 @@ class MarketDataHub:
                     "last_ask": q["ask"] if q else None,
                     "spread_pips": q["spread_pips"] if q else None,
                     "last_update": q["updated_at"] if q else None,
-                    "is_stale": bool(stale and not closed_mkt),
+                    "market_closed": self._closed(q, closed_mkt),
+                    "is_stale": bool(stale),
                 }
             return {
-                "connected": connected,
+                "connected": connected and any(not p["is_stale"] for p in per_pair.values()),
                 "data_mode": self.data_mode,
                 "market_closed": closed_mkt,
                 "last_seen": int(self._mt5_last_seen) if self._mt5_last_seen else None,
                 "seconds_ago": secs_ago,
-                "stale_after_sec": config.STALE_QUOTE_SEC,
+                "stale_after_sec": min(30, config.STALE_QUOTE_SEC) if self._spool_pairs is not None else config.STALE_QUOTE_SEC,
                 "utc_offset_sec": self._mt5_utc_offset_sec,
                 "ticks_received": self._mt5_tick_count,
                 "bars_received": self._mt5_bar_count,
-                "broker": self._mt5_broker,
-                "account": self._mt5_account_label,
-                "client": self._mt5_source_client,
                 "pairs": per_pair,
-                "csv_loaded": {sym: list(tfs.keys()) for sym, tfs in self._csv_bars.items()},
             }
 
     def get_active_source_label(self) -> str:

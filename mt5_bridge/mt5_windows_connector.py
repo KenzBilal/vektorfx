@@ -78,7 +78,7 @@ def push_bars(
     for sym, mt5_sym in symbol_map.items():
         bars_sets = []
         for tf_name, tf_enum in TF_MAP.items():
-            rates = mt5.copy_rates_from_pos(mt5_sym, tf_enum, 0, count)
+            rates = mt5.copy_rates_from_pos(mt5_sym, tf_enum, 1, count)
             if rates is None or len(rates) < 30:
                 continue
             bars = [

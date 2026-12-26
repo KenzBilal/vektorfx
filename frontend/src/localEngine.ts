@@ -392,7 +392,7 @@ class LocalEngine {
     };
   }
 
-  private enrichBars(raw: RawBar[], digits: number): { bars: Bar[]; adx: number; plusDi: number; minusDi: number; atr: number; bbPct: number; stochK: number } {
+  enrichBars(raw: RawBar[], digits: number): { bars: Bar[]; adx: number; plusDi: number; minusDi: number; atr: number; bbPct: number; stochK: number } {
     const n = raw.length;
     const k20 = 2 / 21;
     const k50 = 2 / 51;
@@ -1271,7 +1271,7 @@ class LocalEngine {
     try {
       const saved = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}');
       return {
-        data_mode: saved.data_mode ?? 'DEMO',
+        data_mode: 'DEMO',
         webhook_url: saved.webhook_url ?? '',
         webhook_enabled: Boolean(saved.webhook_enabled),
         bridge_key: saved.bridge_key ?? '',

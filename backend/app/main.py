@@ -7,8 +7,9 @@ import json
 import logging
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
@@ -92,6 +93,7 @@ def _mask_settings(s: Dict[str, Any]) -> Dict[str, Any]:
     out.pop("bridge_key", None)
     out["webhook_url_configured"] = bool(wh)
     out["bridge_key_configured"] = bool(get_bridge_key())
+    out["data_mode"] = hub.data_mode
     out["active_source"] = hub.get_active_source_label()
     return out
 
@@ -112,13 +114,13 @@ async def _send_webhook(message: str, workspace_id: str) -> None:
         logger.warning("Webhook delivery failed (workspace=%s): %s", workspace_id, exc)
 
 
-async def _check_alerts(quotes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+async def _check_alerts(quotes: List[Dict[str, Any]]) -> None:
     qmap = {q["symbol"]: q for q in quotes if q.get("mid") is not None}
-    triggered_events: List[Dict[str, Any]] = []
-    for alert in list_alerts(active_only=True, workspace_id=None):
+    workspace = os.environ.get("VEKTORFX_WORKSPACE_ID", "default")
+    for alert in list_alerts(active_only=True, workspace_id=workspace):
         sym = alert["symbol"]
         q = qmap.get(sym)
-        if not q or alert["target_value"] is None or q.get("is_stale"):
+        if not q or alert["target_value"] is None or q.get("is_stale") or q.get("market_closed"):
             continue
         price = float(q["mid"])
         target = float(alert["target_value"])
@@ -131,12 +133,7 @@ async def _check_alerts(quotes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 f"VektorFX Alert ({q['source']}): {sym} hit {price:.{spec.digits}f} "
                 f"({'≥' if cond == 'PRICE_ABOVE' else '≤'} {target:.{spec.digits}f})"
             )
-            ws_id = str(alert.get("workspace_id", "default"))
-            triggered_events.append(
-                {"alert_id": alert["id"], "workspace_id": ws_id, "symbol": sym, "message": msg, "price": price}
-            )
-            asyncio.create_task(_send_webhook(msg, ws_id))
-    return triggered_events
+            asyncio.create_task(_send_webhook(msg, workspace))
 
 
 async def _broadcast(payload: Dict[str, Any]) -> None:
@@ -161,13 +158,12 @@ async def _ticker_loop() -> None:
             if hub.data_mode == "DEMO":
                 hub.advance_demo_tick()
             quotes = hub.get_quotes()
-            alerts_hit = await _check_alerts(quotes)
+            await _check_alerts(quotes)
             payload: Dict[str, Any] = {
                 "type": "tick",
                 "timestamp": int(time.time()),
                 "source": hub.get_active_source_label(),
                 "quotes": quotes,
-                "alerts_triggered": alerts_hit,
             }
             if tick_idx % 2 == 0:
                 latest_bars: Dict[str, Dict[str, Any]] = {}
@@ -201,12 +197,22 @@ async def lifespan(_app: FastAPI):
     mode = str(saved.get("data_mode", "DEMO")).upper()
     if mode in ("DEMO", "MARKET", "MT5"):
         hub.data_mode = mode
+    spool_task = None
+    if root := os.environ.get("VEKTORFX_SPOOL_DIR"):
+        from .spool import SpoolReader
+        hub.data_mode = "MT5"
+        reader = SpoolReader(Path(root), hub)
+        reader.refresh()
+        spool_task = asyncio.create_task(reader.run())
     _bg_task = asyncio.create_task(_ticker_loop())
     try:
         yield
     finally:
-        if _bg_task:
-            _bg_task.cancel()
+        for task in (_bg_task, spool_task):
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
 
 app = FastAPI(title="VektorFX API", version="2.0.0", lifespan=lifespan)
@@ -238,7 +244,11 @@ async def rate_limit_middleware(request: Request, call_next):
 # ------------------------------------------------------------------
 # Pydantic models
 # ------------------------------------------------------------------
-class MT5TickIn(BaseModel):
+class MT5Input(BaseModel, extra="forbid", allow_inf_nan=False, strict=True):
+    pass
+
+
+class MT5TickIn(MT5Input):
     symbol: str
     bid: float = Field(gt=0)
     ask: float = Field(gt=0)
@@ -247,11 +257,11 @@ class MT5TickIn(BaseModel):
     broker: Optional[str] = None
     account: Optional[str] = None
     client: Optional[str] = None
-    broker_symbol: Optional[str] = None
+    broker_symbol: Optional[str] = Field(default=None, min_length=1, max_length=40)
     server_utc_offset_sec: Optional[int] = Field(default=None, ge=-50400, le=50400)
 
 
-class MT5BarIn(BaseModel):
+class MT5BarIn(MT5Input):
     time: int = Field(gt=1_000_000_000)
     open: float = Field(gt=0)
     high: float = Field(gt=0)
@@ -261,24 +271,25 @@ class MT5BarIn(BaseModel):
     tick_volume: Optional[float] = Field(default=None, ge=0)
 
 
-class MT5BarsPayload(BaseModel):
+class MT5BarsPayload(MT5Input):
     symbol: str
     timeframe: str
-    bars: List[MT5BarIn] = Field(max_length=config.MAX_INGEST_BARS_PER_SET)
+    bars: List[MT5BarIn] = Field(min_length=1, max_length=config.MAX_INGEST_BARS_PER_SET)
     broker: Optional[str] = None
     account: Optional[str] = None
     client: Optional[str] = None
-    broker_symbol: Optional[str] = None
+    broker_symbol: Optional[str] = Field(default=None, min_length=1, max_length=40)
     server_utc_offset_sec: Optional[int] = Field(default=None, ge=-50400, le=50400)
 
 
-class MT5BatchIngest(BaseModel):
+class MT5BatchIngest(MT5Input):
     broker: Optional[str] = None
     account: Optional[str] = None
     client: Optional[str] = None
     server_utc_offset_sec: Optional[int] = Field(default=None, ge=-50400, le=50400)
     ticks: Optional[List[MT5TickIn]] = Field(default=None, max_length=config.MAX_INGEST_TICKS)
-    bars_sets: Optional[List[MT5BarsPayload]] = Field(default=None, max_length=25)
+    bars_sets: Optional[List[MT5BarsPayload]] = Field(default=None, max_length=25, alias="bars")
+    model_config = {"populate_by_name": True}
 
 
 class SignalCreate(BaseModel):
@@ -461,11 +472,14 @@ def src_is_live(mode: str) -> bool:
 
 @app.get("/api/analyze/{symbol}", dependencies=[Depends(require_read_auth)])
 def analyze_pair(
+    request: Request,
     symbol: str,
     timeframe: str = Query("H1"),
     limit: int = Query(300, ge=80, le=1000),
     use_csv: bool = Query(False),
 ) -> Dict[str, Any]:
+    if use_csv:
+        require_admin_auth(request)
     sym = _validate_symbol(symbol)
     tf = _validate_tf(timeframe)
     df, src, freshness = hub.get_bars_strict(
@@ -541,6 +555,7 @@ def multi_timeframe_matrix(symbol: str) -> Dict[str, Any]:
 
 @app.get("/api/backtest/{symbol}", dependencies=[Depends(require_read_auth)])
 def backtest_pair(
+    request: Request,
     symbol: str,
     timeframe: str = Query("H1"),
     rr_target: float = Query(2.0, ge=1.0, le=5.0),
@@ -549,6 +564,8 @@ def backtest_pair(
     commission_per_lot_rt: Optional[float] = Query(None, ge=0.0, le=50.0),
     use_csv: bool = Query(False),
 ) -> Dict[str, Any]:
+    if use_csv:
+        require_admin_auth(request)
     sym = _validate_symbol(symbol)
     tf = _validate_tf(timeframe)
     df, src, freshness = hub.get_bars_strict(sym, tf, limit=1500, use_csv=use_csv, closed_only=not use_csv)
@@ -661,7 +678,13 @@ async def mt5_bars(payload: MT5BarsPayload) -> Dict[str, Any]:
 
 
 @app.post("/api/mt5/ingest", dependencies=[Depends(require_bridge_auth)])
-async def mt5_batch_ingest(payload: MT5BatchIngest) -> Dict[str, Any]:
+async def mt5_batch_ingest(payload: MT5BatchIngest | MT5TickIn | MT5BarsPayload) -> Dict[str, Any]:
+    if isinstance(payload, MT5TickIn):
+        payload = MT5BatchIngest(ticks=[payload])
+    elif isinstance(payload, MT5BarsPayload):
+        payload = MT5BatchIngest(bars_sets=[payload])
+    if not payload.ticks and not payload.bars_sets:
+        raise HTTPException(status_code=400, detail="Missing MT5 ticks or bar sets.")
     meta = {
         "broker": payload.broker,
         "account": payload.account,
@@ -680,6 +703,8 @@ async def mt5_batch_ingest(payload: MT5BatchIngest) -> Dict[str, Any]:
             try:
                 if hub.ingest_mt5_tick(d):
                     ticks_ok += 1
+                else:
+                    errors.append("Unsupported tick symbol.")
             except ValueError as exc:
                 errors.append(str(exc))
     if payload.bars_sets:
@@ -694,7 +719,10 @@ async def mt5_batch_ingest(payload: MT5BatchIngest) -> Dict[str, Any]:
                 bars_ok += r["ingested"]
             except ValueError as exc:
                 errors.append(f"{bs.symbol} {bs.timeframe}: {exc}")
-    return {"ok": True, "ticks_ingested": ticks_ok, "bars_ingested": bars_ok, "errors": errors}
+    result = {"ok": not errors, "ticks_ingested": ticks_ok, "bars_ingested": bars_ok, "errors": errors}
+    if errors:
+        raise HTTPException(status_code=400, detail=result)
+    return result
 
 
 @app.get("/api/mt5/download/{filename}", dependencies=[Depends(require_read_auth)])
@@ -824,8 +852,9 @@ def api_update_settings(request: Request, payload: SettingsUpdate) -> Dict[str, 
         mode = str(updates["data_mode"]).upper()
         if mode not in ("DEMO", "MARKET", "MT5"):
             raise HTTPException(status_code=400, detail="data_mode must be DEMO, MARKET, or MT5.")
+        if os.environ.get("VEKTORFX_SPOOL_DIR") and mode != "MT5":
+            raise HTTPException(status_code=400, detail="File spool requires MT5 mode.")
         updates["data_mode"] = mode
-        hub.data_mode = mode
     if "webhook_url" in updates:
         try:
             updates["webhook_url"] = validate_webhook_url(str(updates["webhook_url"]))
@@ -833,7 +862,10 @@ def api_update_settings(request: Request, payload: SettingsUpdate) -> Dict[str, 
             raise HTTPException(status_code=400, detail=str(exc))
     if "account_currency" in updates:
         updates["account_currency"] = str(updates["account_currency"]).upper()
-    return _mask_settings(update_settings(updates, workspace_id=ws_id))
+    saved = update_settings(updates, workspace_id=ws_id)
+    if "data_mode" in updates:
+        hub.data_mode = updates["data_mode"]
+    return _mask_settings(saved)
 
 
 # ------------------------------------------------------------------
@@ -841,31 +873,36 @@ def api_update_settings(request: Request, payload: SettingsUpdate) -> Dict[str, 
 # ------------------------------------------------------------------
 @app.websocket("/ws/stream")
 async def ws_stream(websocket: WebSocket) -> None:
-    from .security import _const_eq, env_bool, get_admin_token, get_read_token, is_insecure_dev
+    from .security import _const_eq, env_bool, get_admin_token, get_read_token, is_insecure_dev, is_loopback_client
 
-    origin = websocket.headers.get("origin", "").rstrip("/")
-    allowed = get_allowed_origins()
-    if origin and origin not in allowed:
+    origins = websocket.headers.getlist("origin")
+    if websocket.scope["query_string"] or (origins and (len(origins) != 1 or origins[0] not in get_allowed_origins())):
         await websocket.close(code=1008)
         return
 
     read_tok = get_read_token()
     admin_tok = get_admin_token()
+    if not (read_tok or admin_tok or (is_insecure_dev() and is_loopback_client(websocket))
+            or env_bool("VEKTORFX_PUBLIC_READ_ONLY")):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
     if read_tok or admin_tok:
-        q_tok = (websocket.query_params.get("token") or "").strip()
-        auth_h = (websocket.headers.get("authorization") or "").strip()
-        if auth_h.lower().startswith("bearer "):
-            q_tok = auth_h[7:].strip()
-        if not (_const_eq(q_tok, read_tok) or _const_eq(q_tok, admin_tok)):
-            await websocket.close(code=1008)
+        auth = websocket.headers.get("authorization", "")
+        try:
+            # Browsers cannot set Authorization on the handshake. Never put a token in a URL.
+            if not auth:
+                auth = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+            token = auth[7:] if auth.lower().startswith("bearer ") else ""
+            if not (_const_eq(token, read_tok) or _const_eq(token, admin_tok)):
+                await websocket.close(code=1008)
+                return
+        except WebSocketDisconnect:
             return
-    elif not is_insecure_dev() and not env_bool("VEKTORFX_PUBLIC_READ_ONLY", default=False):
-        client_host = websocket.client.host if websocket.client else ""
-        if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        except (TimeoutError, KeyError, TypeError):
             await websocket.close(code=1008)
             return
 
-    await websocket.accept()
     ws_clients.add(websocket)
     try:
         await websocket.send_text(

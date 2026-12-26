@@ -4,10 +4,10 @@ This branch (`feat/production-hardening`) is **not yet merged or deployed**. Fol
 
 ## 1. Reconciling with Haiwa's Arch MT5 Bridge
 
-No local Arch bridge source directory was present on this host during hardening (only the Wine prefix `/home/kenz/.local/share/vektorfx-mt5`, which was left untouched). Before merging:
+The isolated Arch integration uses [the verification runbook](../mt5_bridge/ARCH.md). The spool is a local input to the same strict market hub. It uses no HTTP bridge key. The separately authenticated market reader exposes only approved market snapshots and their read-only analysis and backtests. For direct HTTP exporters, keep the bridge authentication checks below.
 
 1. Compare the Arch bridge payload against [MT5_BRIDGE_CONTRACT.md](./MT5_BRIDGE_CONTRACT.md).
-2. Confirm the Arch bridge sends `X-API-Key: <VEKTORFX_BRIDGE_KEY>` (or `Authorization: Bearer ...`).
+2. Confirm any HTTP exporter sends `X-API-Key: <VEKTORFX_BRIDGE_KEY>` (or `Authorization: Bearer ...`).
 3. Add `broker_symbol` (exact broker alias such as `XAUUSDm`) and `server_utc_offset_sec` (broker UTC offset in seconds) if the broker server clock is not UTC. Both fields are optional and backward-compatible.
 4. Verify the Arch bridge emits **closed bar timestamps in epoch seconds** (not milliseconds) and never includes order-execution logic.
 5. Run a live read-only smoke test against staging and confirm:
@@ -19,9 +19,9 @@ No local Arch bridge source directory was present on this host during hardening 
 
 - Schema updates in `backend/app/database.py` are **additive** (`CREATE TABLE IF NOT EXISTS` for `market_bars` and `workspace_settings`, plus guarded `ALTER TABLE ... ADD COLUMN workspace_id`).
 - Existing `signals` and `alerts` rows receive `workspace_id = 'default'`.
-- Back up `backend/data/vektorfx.db` before starting the updated backend:
+- Back up `data/vektorfx.db` before starting the updated backend:
   ```bash
-  cp backend/data/vektorfx.db backend/data/vektorfx.db.bak
+  cp data/vektorfx.db data/vektorfx.db.bak
   ```
 - SQLite runs in `WAL` mode with `busy_timeout = 5000`.
 

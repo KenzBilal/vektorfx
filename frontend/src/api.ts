@@ -24,9 +24,20 @@ export function getBackendUrl(): string {
   return (saved || env).replace(/\/$/, '');
 }
 
+function checkedBase(url: string): string {
+  if (!url) return '';
+  const parsed = new URL(url);
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if ((parsed.protocol !== 'https:' && !(local && parsed.protocol === 'http:')) ||
+      parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Use an HTTPS backend or a loopback URL without credentials, query or fragment.');
+  }
+  return url;
+}
+
 export function setBackendUrl(url: string): void {
   const clean = url.trim().replace(/\/$/, '');
-  if (clean) localStorage.setItem(LS_BACKEND, clean);
+  if (clean) localStorage.setItem(LS_BACKEND, checkedBase(clean));
   else localStorage.removeItem(LS_BACKEND);
   backendAvailable = null;
 }
@@ -62,6 +73,8 @@ function isLocalDev(): boolean {
 }
 
 export async function hasLiveBackend(): Promise<boolean> {
+  // A configured connection must fail visibly instead of entering standalone DEMO.
+  if (getBackendUrl() || getReadToken() || getAdminToken()) return true;
   if (backendAvailable !== null) return backendAvailable;
   const base = getBackendUrl();
   if (!base && !isLocalDev()) {
@@ -92,20 +105,16 @@ export function isStandaloneMode(): boolean {
 }
 
 export function getWsUrl(): string | null {
-  if (backendAvailable !== true) return null;
-  const base = getBackendUrl();
-  const tok = getReadToken() || getAdminToken();
-  const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+  if (backendAvailable !== true && !getBackendUrl() && !getReadToken() && !getAdminToken()) return null;
+  const base = checkedBase(getBackendUrl());
   if (base) {
-    return `${base.replace(/^http/, 'ws')}/ws/stream${qs}`;
+    return `${base.replace(/^http/, 'ws')}/ws/stream`;
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws/stream${qs}`;
+  return `${proto}//${window.location.host}/ws/stream`;
 }
 
 export function getBridgeDownloadUrl(filename: 'VektorFX_Bridge.mq5' | 'mt5_windows_connector.py'): string {
-  const base = getBackendUrl();
-  if (backendAvailable === true) return `${base}/api/mt5/download/${filename}`;
   return `/mt5_bridge/${filename}`;
 }
 
@@ -117,12 +126,12 @@ function authHeaders(isAdmin = false): Record<string, string> {
 }
 
 async function jsonReq<T>(path: string, init?: RequestInit, isAdmin = false): Promise<T> {
-  const base = getBackendUrl();
+  const base = checkedBase(getBackendUrl());
   const headers: Record<string, string> = {
     ...authHeaders(isAdmin),
     ...(init?.headers as Record<string, string> | undefined),
   };
-  const res = await fetch(`${base}${path}`, { ...init, headers });
+  const res = await fetch(`${base}${path}`, { ...init, headers, redirect: 'error' });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -149,7 +158,7 @@ export const api = {
 
   analyze: async (symbol: PairSymbol, tf: Timeframe, useCsv = false) =>
     (await hasLiveBackend())
-      ? jsonReq<AnalysisResponse>(`/api/analyze/${symbol}?timeframe=${tf}&limit=300&use_csv=${useCsv}`)
+      ? jsonReq<AnalysisResponse>(`/api/analyze/${symbol}?timeframe=${tf}&limit=300&use_csv=${useCsv}`, undefined, useCsv)
       : localEngine.analyze(symbol, tf, useCsv),
 
   getMTF: async (symbol: PairSymbol) =>
@@ -160,7 +169,7 @@ export const api = {
   runBacktest: async (symbol: PairSymbol, tf: Timeframe, rr = 2.0, minConf = 55, useCsv = false) =>
     (await hasLiveBackend())
       ? jsonReq<BacktestResponse>(
-          `/api/backtest/${symbol}?timeframe=${tf}&rr_target=${rr}&min_confidence=${minConf}&use_csv=${useCsv}`
+          `/api/backtest/${symbol}?timeframe=${tf}&rr_target=${rr}&min_confidence=${minConf}&use_csv=${useCsv}`, undefined, useCsv
         )
       : localEngine.runBacktest(symbol, tf, rr, minConf, useCsv),
 
@@ -281,7 +290,7 @@ export function biasTone(bias: string): {
     return {
       text: 'text-[var(--bull)]',
       bg: 'bg-[var(--bull-soft)]',
-      border: 'border-emerald-500/30',
+      border: 'border-[var(--bull-border)]',
       color: 'var(--bull)',
     };
   }
@@ -289,14 +298,14 @@ export function biasTone(bias: string): {
     return {
       text: 'text-[var(--bear)]',
       bg: 'bg-[var(--bear-soft)]',
-      border: 'border-rose-500/30',
+      border: 'border-[var(--bear-border)]',
       color: 'var(--bear)',
     };
   }
   return {
     text: 'text-[var(--gold)]',
     bg: 'bg-[var(--gold-soft)]',
-    border: 'border-amber-500/30',
+    border: 'border-[var(--gold-border)]',
     color: 'var(--gold)',
   };
 }

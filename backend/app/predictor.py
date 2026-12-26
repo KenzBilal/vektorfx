@@ -175,7 +175,9 @@ def _train_or_get_model(
 
     with _model_cache_lock:
         cached = _model_cache.get(cache_key)
-        if cached and cached["bar_sig"] == bar_sig and (now - cached["trained_at"]) < 120:
+        # A re-export can correct MT5 candles without changing count or last open.
+        if (cached and cached["bar_sig"] == bar_sig and (now - cached["trained_at"]) < 120
+                and (source != "MT5" or cached["inputs"].equals(ind))):
             return cached
 
     if _is_flat_series(ind):
@@ -253,6 +255,8 @@ def _train_or_get_model(
         "reason": None,
     }
     with _model_cache_lock:
+        if source == "MT5":
+            result["inputs"] = ind.copy()
         _model_cache[cache_key] = result
     return result
 

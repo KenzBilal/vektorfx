@@ -156,6 +156,9 @@ def get_settings(workspace_id: str = "default") -> Dict[str, Any]:
     base = get_global_settings()
     if workspace_id == "default":
         return base
+    # Only the selected feed is global. Never inherit the default webhook or balance.
+    base = {"data_mode": base["data_mode"], "webhook_url": "", "webhook_enabled": False,
+            "account_balance": 10000.0, "risk_pct": 1.0, "account_currency": "USD"}
     with _lock:
         conn = _connect()
         try:

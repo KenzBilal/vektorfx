@@ -55,6 +55,7 @@ def test_auth_tokens_masked_secrets_workspace_isolation(isolated_db, clean_auth_
         "thesis": ["test"],
         "source": "CSV",
     }
+    monkeypatch.setenv("VEKTORFX_WORKSPACE_ID", "ws-a")
     created = client.post(
         "/api/signals",
         json=sig_payload,
@@ -68,11 +69,11 @@ def test_auth_tokens_masked_secrets_workspace_isolation(isolated_db, clean_auth_
         "/api/signals",
         headers={"Authorization": "Bearer admin-secret-123", "X-Workspace-Id": "ws-b"},
     )
-    assert list_b.json()["signals"] == []
+    assert list_b.status_code == 403
     assert client.delete(
         f"/api/signals/{sig_id}",
         headers={"Authorization": "Bearer admin-secret-123", "X-Workspace-Id": "ws-b"},
-    ).status_code == 404
+    ).status_code == 403
 
     # Invalid status enum fails validation
     bad_status = client.patch(

@@ -19,7 +19,7 @@ VektorFX is a **read-only, simulation-only** market analysis platform covering f
 | - predictor.py: Purged chronological ML + calibrated probs, rolling walk-forward    |
 | - risk.py: Broker contract/tick/volume floor-to-step + costs + FX conversion        |
 +-------------------------------------------------------------------------------------+
-        | (Read-only Bearer token / WS ?token=, restricted CORS)
+        | (Read-only Bearer token / WS first-frame bearer, restricted CORS)
         v
 [React + Vite + Lightweight Charts Frontend (frontend/src/)]
 - Standalone browser mode (explicit SYNTHETIC DEMO + local CSV backtest) when unlinked
@@ -29,7 +29,7 @@ VektorFX is a **read-only, simulation-only** market analysis platform covering f
 
 ## Data Mode Separation
 
-- `MT5`: Exclusively ticks and bars pushed to `/api/mt5/ingest`. Never falls back to `DEMO` or `MARKET`.
+- `MT5`: Broker ticks and closed bars from authenticated HTTP ingestion or the exclusive [Arch spool](../mt5_bridge/ARCH.md). Never falls back to `DEMO` or `MARKET`.
 - `MARKET`: Delayed third-party feed (`yfinance`). Marks `XAUUSD` explicitly as `GC=F` COMEX futures proxy, not spot gold.
 - `CSV`: User-uploaded MT5 or standard OHLCV CSV, persisted in SQLite `market_bars`. Strictly validated for timestamps, OHLC bounds, finiteness, duplicates, ordering, minimum rows, and timeframe cadence.
 - `DEMO`: Clearly labeled synthetic simulation seeded with OS entropy (`secrets.randbits(32)` in backend; Web Crypto/fallback in browser). Never presented as real-market evidence.

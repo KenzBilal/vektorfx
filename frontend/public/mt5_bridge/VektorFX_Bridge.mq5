@@ -170,7 +170,7 @@ void SyncAllBars()
       {
          MqlRates rates[];
          ArraySetAsSeries(rates, false);
-         int copied = CopyRates(mt5Sym, TFS[t], 0, InpBarsCount, rates);
+         int copied = CopyRates(mt5Sym, TFS[t], 1, InpBarsCount, rates);
          if (copied < 30) continue;
 
          string barsStr = "";

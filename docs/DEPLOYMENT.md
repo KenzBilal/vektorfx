@@ -12,10 +12,15 @@ Copy `.env.example` to your server environment (never commit `.env` files):
 | `VEKTORFX_ALLOWED_ORIGINS` | Comma-separated explicit CORS origins (no `*` wildcards). |
 | `VEKTORFX_PUBLIC_READ_ONLY` | Optional `0`/`1` opt-in for public read-only market endpoints. Defaults to `0` (fail closed). |
 | `VEKTORFX_DEV_INSECURE` | Loopback-only dev bypass (`127.0.0.1` / `::1`). **Never enable behind a proxy or tunnel.** |
-| `VEKTORFX_DB_PATH` | SQLite database path (default `backend/data/vektorfx.db`). |
-| `VEKTORFX_STALE_SECONDS` | Threshold in seconds before MT5 quotes/bars are marked stale (default `30`). |
+| `VEKTORFX_DB_PATH` | SQLite database path (default `data/vektorfx.db`). |
+| `VEKTORFX_STALE_QUOTE_SEC` | Quote age threshold in seconds (default 45, capped at 30 for the file spool). |
+| `VEKTORFX_WORKSPACE_ID` | Single workspace authorized for admin requests and alerts (default `default`). The optional header must match exactly. |
+| `VEKTORFX_SPOOL_DIR` | Optional exclusive Arch input directory for the private app. See the [Arch runbook](../mt5_bridge/ARCH.md). |
 
 ## Security Rules
+
+For remote MT5, follow the [dedicated Arch reader runbook](../mt5_bridge/ARCH.md#remote-reader-over-authenticated-https). Its `/#mt5` entry uses only the independent memory-only session token. The API environment variables and Connections instructions here apply to the separate standard workspace. Never route remote reader sessions to the full API. Private API CSV analysis and backtest require admin authorization. Browser WebSockets send `Bearer <read token>` in the first text frame within five seconds, before any snapshot. Header authentication also works. Query strings are rejected. Disable query logging at ingress for obsolete clients. Workspace alert details stay off the market stream. Use distinct tokens and a separate DB per private instance. The dev bypass requires all tokens to be unset.
+
 
 1. **Never expose an unauthenticated backend via `cloudflared` or port forwarding.** `mt5_bridge/start_vektorfx_mt5.bat` now binds `127.0.0.1:8000` only and disables automatic public tunnels.
 2. **Terminate TLS at the reverse proxy** (Caddy, nginx, Railway, Render, Fly.io, or authenticated Cloudflare Access/Tunnel) before connecting a remote Vercel frontend or MT5 bridge.
