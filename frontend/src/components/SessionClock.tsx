@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Clock } from 'lucide-react';
 import { GLOBAL_SESSIONS, getSessionUtcWindow, isFxWeekend, isSessionActive } from '../sessionClockUtils';
+import { StatusBadge } from './StatusBadge';
 
 export function SessionClock() {
   const [now, setNow] = useState(() => new Date());
@@ -12,42 +12,27 @@ export function SessionClock() {
 
   const utcHour = now.getUTCHours() + now.getUTCMinutes() / 60;
   const utcStr = now.toISOString().slice(11, 16) + ' UTC';
-  const istStr =
-    now.toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }) + ' IST';
   const weekend = isFxWeekend(now);
   const londonOpen = isSessionActive(now, GLOBAL_SESSIONS[2]);
   const nyOpen = isSessionActive(now, GLOBAL_SESSIONS[3]);
   const overlap = !weekend && londonOpen && nyOpen;
 
   return (
-    <div className="glass-panel rounded-2xl p-4 sm:p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+    <section className="panel p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div className="flex flex-wrap items-center gap-2">
-          <Clock className="w-4 h-4 text-[var(--ai-cyan)]" aria-hidden="true" />
-          <h3 className="text-sm font-semibold">Global Forex Sessions (DST-Aware)</h3>
+          <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">FX Sessions</h3>
+          <span className="text-[11px] text-[var(--text-muted)]">DST-aware (IANA)</span>
           {weekend ? (
-            <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-500/15 text-[var(--text-secondary)]">
-              Weekend Closed
-            </span>
+            <StatusBadge label="Weekend closed" tone="neutral" />
           ) : overlap ? (
-            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/25">
-              London–NY Overlap · Peak Liquidity
-            </span>
+            <StatusBadge label="London–NY overlap" tone="warn" />
           ) : null}
         </div>
-        <div className="flex items-center gap-3 text-[11px] font-mono-num text-[var(--text-secondary)]">
-          <span>{utcStr}</span>
-          <span className="opacity-30">|</span>
-          <span>{istStr}</span>
-        </div>
+        <span className="text-[11px] font-mono-num text-[var(--text-secondary)]">{utcStr}</span>
       </div>
 
-      <div className="space-y-3">
+      <div className="space-y-2.5">
         {GLOBAL_SESSIONS.map((s) => {
           const active = isSessionActive(now, s);
           const { openUtc, closeUtc } = getSessionUtcWindow(now, s);
@@ -60,53 +45,43 @@ export function SessionClock() {
                 ];
 
           return (
-            <div key={s.name} className="grid grid-cols-[88px_1fr_54px] sm:grid-cols-[110px_1fr_64px] items-center gap-2 sm:gap-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${active ? 'animate-pulse-dot' : 'opacity-25'}`}
-                  style={{ backgroundColor: s.color }}
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium leading-tight truncate">{s.name}</div>
-                  <div className="text-[10px] text-[var(--text-muted)] truncate">{s.city}</div>
-                </div>
+            <div key={s.name} className="grid grid-cols-[76px_1fr_50px] sm:grid-cols-[96px_1fr_56px] items-center gap-2.5">
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">{s.name}</div>
+                <div className="text-[10px] text-[var(--text-muted)] truncate">{s.city}</div>
               </div>
 
-              <div className="relative h-2.5 rounded-full bg-slate-500/10 overflow-hidden">
+              <div className="relative h-2 rounded-[2px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] overflow-hidden">
                 {segments.map((seg, i) => (
                   <div
                     key={i}
-                    className="absolute top-0 bottom-0 rounded-full transition-opacity"
+                    className="absolute top-0 bottom-0"
                     style={{
                       left: `${seg.left}%`,
                       width: `${seg.width}%`,
-                      backgroundColor: s.color,
-                      opacity: active ? 0.78 : 0.25,
+                      backgroundColor: active ? 'var(--text-secondary)' : 'var(--border-strong)',
+                      opacity: active ? 0.65 : 0.45,
                     }}
                   />
                 ))}
                 <div
-                  className="absolute top-0 bottom-0 w-[2px] bg-white shadow-[0_0_6px_#fff]"
+                  className="absolute top-0 bottom-0 w-[2px] bg-[var(--text-primary)]"
                   style={{ left: `${(utcHour / 24) * 100}%` }}
                 />
               </div>
 
               <div className="text-right">
-                <span
-                  className={`text-[10px] font-semibold uppercase tracking-wide ${
-                    active ? '' : 'text-[var(--text-muted)]'
-                  }`}
-                  style={active ? { color: s.color } : undefined}
-                >
-                  {active ? 'Active' : 'Closed'}
+                <span className={`text-[11px] font-medium ${active ? 'text-[var(--bull)]' : 'text-[var(--text-muted)]'}`}>
+                  {active ? 'Open' : 'Closed'}
                 </span>
               </div>
             </div>
           );
         })}
-        <div className="grid grid-cols-[88px_1fr_54px] sm:grid-cols-[110px_1fr_64px] gap-2 sm:gap-3 pt-1">
+
+        <div className="grid grid-cols-[76px_1fr_50px] sm:grid-cols-[96px_1fr_56px] gap-2.5 pt-0.5">
           <div />
-          <div className="flex justify-between text-[9px] font-mono-num text-[var(--text-muted)]">
+          <div className="flex justify-between text-[10px] font-mono-num text-[var(--text-muted)]">
             <span>00</span>
             <span>06</span>
             <span>12</span>
@@ -116,6 +91,6 @@ export function SessionClock() {
           <div />
         </div>
       </div>
-    </div>
+    </section>
   );
 }

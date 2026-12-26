@@ -290,7 +290,7 @@ export function biasTone(bias: string): {
     return {
       text: 'text-[var(--bull)]',
       bg: 'bg-[var(--bull-soft)]',
-      border: 'border-emerald-500/30',
+      border: 'border-[var(--bull-border)]',
       color: 'var(--bull)',
     };
   }
@@ -298,14 +298,14 @@ export function biasTone(bias: string): {
     return {
       text: 'text-[var(--bear)]',
       bg: 'bg-[var(--bear-soft)]',
-      border: 'border-rose-500/30',
+      border: 'border-[var(--bear-border)]',
       color: 'var(--bear)',
     };
   }
   return {
     text: 'text-[var(--gold)]',
     bg: 'bg-[var(--gold-soft)]',
-    border: 'border-amber-500/30',
+    border: 'border-[var(--gold-border)]',
     color: 'var(--gold)',
   };
 }
