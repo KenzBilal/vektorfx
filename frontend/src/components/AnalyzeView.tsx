@@ -19,7 +19,7 @@ import type {
   SignalRecord,
   Timeframe,
 } from '../types';
-import { biasTone, calcLotSize, fmtPrice } from '../api';
+import { biasTone, calculatePositionSize, fmtPrice, fmtUtcTime } from '../api';
 import { ConfidenceGauge } from './ConfidenceGauge';
 import { ProChart, type ChartOverlays } from './ProChart';
 import { SubOscillator } from './SubOscillator';
@@ -88,21 +88,30 @@ export function AnalyzeView({
   const toggleOverlay = (k: keyof ChartOverlays) =>
     setOverlays((prev) => ({ ...prev, [k]: !prev[k] }));
 
-  const lotSize = useMemo(() => {
-    if (!analysis) return 0;
-    return calcLotSize(balance, riskPct, analysis.trade_plan.risk_pips, analysis.symbol);
-  }, [analysis, balance, riskPct]);
+  const riskResult = useMemo(() => {
+    if (!analysis || !analysis.trade_plan) return null;
+    return calculatePositionSize({
+      balance,
+      riskPct,
+      stopPips: analysis.trade_plan.risk_pips,
+      symbol: analysis.symbol,
+      spreadPips,
+    });
+  }, [analysis, balance, riskPct, spreadPips]);
 
   const handleCopyPlan = () => {
-    if (!analysis) return;
+    if (!analysis || !analysis.trade_plan || !riskResult) return;
     const tp = analysis.trade_plan;
     const d = analysis.digits;
+    const sizeLine = riskResult.allowed
+      ? `Est. Lot (${riskPct}% of $${balance}): ${riskResult.recommended_lots.toFixed(2)} (est. loss $${riskResult.actual_estimated_loss.toFixed(2)})`
+      : `Size REFUSED: ${riskResult.reason}`;
     const text = [
-      `VektorFX ${analysis.symbol} (${analysis.timeframe}) — ${analysis.prediction.bias} (${analysis.prediction.confidence}%)`,
+      `VektorFX ${analysis.symbol} (${analysis.timeframe}) [${analysis.source}] — ${analysis.prediction.bias} (${analysis.prediction.confidence}%)`,
       `Entry: ${fmtPrice(tp.entry, d)}`,
       `SL: ${fmtPrice(tp.sl, d)} (${tp.risk_pips} pips)`,
       `TP1: ${fmtPrice(tp.tp1, d)} | TP2: ${fmtPrice(tp.tp2, d)} | TP3: ${fmtPrice(tp.tp3, d)}`,
-      `R:R (TP2): 1:${tp.rr_tp2} | Est. Lot (${riskPct}% of $${balance}): ${lotSize.toFixed(2)}`,
+      `R:R (TP2): 1:${tp.rr_tp2} | ${sizeLine}`,
     ].join('\n');
     navigator.clipboard.writeText(text).catch(() => {});
     setCopiedPlan(true);
@@ -197,13 +206,13 @@ export function AnalyzeView({
             <ProChart analysis={analysis} overlays={overlays} theme={theme} livePrice={livePrice} />
           </div>
 
-          {/* Subtle Bottom Strip with Quick Stats */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] bg-[var(--bg-elevated)]/40">
-            <div className="flex items-center gap-4 font-mono-num">
+          {/* Subtle Bottom Strip with Quick Stats & Real Data Freshness */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] bg-[var(--bg-elevated)]/40">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num">
               <span>
                 Spot <strong className="text-[var(--text-primary)]">{fmtPrice(displayPrice, d)}</strong>
               </span>
-              {spreadPips !== undefined && (
+              {spreadPips !== undefined && spreadPips !== null && (
                 <span>
                   Spread <strong className="text-[var(--text-secondary)]">{spreadPips.toFixed(1)}p</strong>
                 </span>
@@ -217,9 +226,24 @@ export function AnalyzeView({
               <span>
                 ADX <strong className="text-[var(--text-secondary)]">{analysis.indicators.adx.toFixed(1)}</strong>
               </span>
+              {analysis.freshness?.last_candle_at && (
+                <span className="text-[10px]">
+                  Bar {fmtUtcTime(analysis.freshness.last_candle_at)}
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-[var(--ai-cyan)]" />
+              {analysis.freshness?.is_stale && (
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-500/15 text-rose-400">
+                  STALE
+                </span>
+              )}
+              {analysis.freshness?.market_closed && (
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-500/15 text-[var(--text-secondary)]">
+                  MKT CLOSED
+                </span>
+              )}
+              <Layers className="w-3.5 h-3.5 text-[var(--ai-cyan)]" aria-hidden="true" />
               <span className="capitalize">
                 Structure:{' '}
                 <strong
@@ -236,6 +260,11 @@ export function AnalyzeView({
               </span>
             </div>
           </div>
+          {analysis.freshness?.instrument_note && (
+            <div className="px-3 sm:px-4 py-1.5 text-[10.5px] bg-amber-500/10 text-amber-300 border-t border-amber-500/20">
+              {analysis.freshness.instrument_note}
+            </div>
+          )}
         </div>
 
         {/* Collapsible Secondary Dock (keeps primary view clean & airy) */}
@@ -318,8 +347,8 @@ export function AnalyzeView({
                           </div>
                           <div className={`text-[11px] font-semibold ${rt.text}`}>{r.bias}</div>
                           <div className="mt-2 h-1.5 w-full rounded-full bg-slate-500/15 overflow-hidden flex">
-                            <div className="bg-emerald-500 h-full" style={{ width: `${r.p_up}%` }} />
-                            <div className="bg-rose-500 h-full ml-auto" style={{ width: `${r.p_down}%` }} />
+                            <div className="bg-emerald-500 h-full" style={{ width: `${r.p_up ?? 0}%` }} />
+                            <div className="bg-rose-500 h-full ml-auto" style={{ width: `${r.p_down ?? 0}%` }} />
                           </div>
                           <div className="mt-1.5 flex justify-between text-[10px] font-mono-num text-[var(--text-muted)]">
                             <span>RSI {r.rsi.toFixed(0)}</span>
@@ -530,34 +559,40 @@ export function AnalyzeView({
             </div>
           </div>
 
-          {/* Probability Split Bar */}
-          <div className="mt-3">
-            <div className="flex justify-between text-[10px] font-mono-num mb-1">
-              <span className="text-[var(--bull)] font-semibold">
-                Up {analysis.prediction.probabilities.up.toFixed(0)}%
-              </span>
-              <span className="text-[var(--text-muted)]">
-                Flat {analysis.prediction.probabilities.flat.toFixed(0)}%
-              </span>
-              <span className="text-[var(--bear)] font-semibold">
-                Down {analysis.prediction.probabilities.down.toFixed(0)}%
-              </span>
+          {/* Probability Split Bar (only when trained ML model is available) */}
+          {analysis.prediction.probabilities ? (
+            <div className="mt-3">
+              <div className="flex justify-between text-[10px] font-mono-num mb-1">
+                <span className="text-[var(--bull)] font-semibold">
+                  Up {analysis.prediction.probabilities.up.toFixed(0)}%
+                </span>
+                <span className="text-[var(--text-muted)]">
+                  Flat {analysis.prediction.probabilities.flat.toFixed(0)}%
+                </span>
+                <span className="text-[var(--bear)] font-semibold">
+                  Down {analysis.prediction.probabilities.down.toFixed(0)}%
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-slate-500/15">
+                <div
+                  className="bg-emerald-500 transition-all duration-500"
+                  style={{ width: `${analysis.prediction.probabilities.up}%` }}
+                />
+                <div
+                  className="bg-slate-400/35 transition-all duration-500"
+                  style={{ width: `${analysis.prediction.probabilities.flat}%` }}
+                />
+                <div
+                  className="bg-rose-500 transition-all duration-500"
+                  style={{ width: `${analysis.prediction.probabilities.down}%` }}
+                />
+              </div>
             </div>
-            <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-slate-500/15">
-              <div
-                className="bg-emerald-500 transition-all duration-500"
-                style={{ width: `${analysis.prediction.probabilities.up}%` }}
-              />
-              <div
-                className="bg-slate-400/35 transition-all duration-500"
-                style={{ width: `${analysis.prediction.probabilities.flat}%` }}
-              />
-              <div
-                className="bg-rose-500 transition-all duration-500"
-                style={{ width: `${analysis.prediction.probabilities.down}%` }}
-              />
+          ) : (
+            <div className="mt-3 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-muted)]">
+              ML Probabilities: <strong className="text-[var(--text-secondary)]">Unavailable</strong> — showing indicator confluence only.
             </div>
-          </div>
+          )}
 
           {/* Quick Thesis Notes */}
           {analysis.prediction.thesis.length > 1 && (
@@ -572,118 +607,151 @@ export function AnalyzeView({
           )}
         </div>
 
-        {/* 2. Trade Plan Card (Signals-Only) + Position Size Calculator */}
+        {/* 2. Trade Plan Card (Signals-Only; NEVER fabricated on NEUTRAL) + Broker-Accurate Risk Calc */}
         <div className="glass-panel rounded-2xl p-4">
           <div className="flex items-center justify-between mb-2.5">
             <div className="flex items-center gap-1.5 text-xs font-semibold">
-              <ShieldCheck className="w-4 h-4 text-[var(--bull)]" />
+              <ShieldCheck className="w-4 h-4 text-[var(--bull)]" aria-hidden="true" />
               Signal Setup
-              <span className="text-[10px] font-normal text-[var(--text-muted)]">(Signals Only)</span>
+              <span className="text-[10px] font-normal text-[var(--text-muted)]">(Sim Only)</span>
             </div>
-            <span className="text-[10px] font-mono-num font-semibold px-2 py-0.5 rounded-full bg-[var(--ai-soft)] text-indigo-300">
-              R:R 1:{analysis.trade_plan.rr_tp2}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 gap-1.5 text-xs font-mono-num">
-            <div className="elevated-card rounded-xl p-2">
-              <div className="text-[10px] text-[var(--text-muted)] font-sans">Entry Zone</div>
-              <div className="font-semibold text-[var(--text-primary)] mt-0.5">
-                {fmtPrice(analysis.trade_plan.entry, d)}
-              </div>
-            </div>
-            <div className="elevated-card rounded-xl p-2 border-rose-500/20">
-              <div className="text-[10px] text-[var(--bear)] font-sans">Stop Loss</div>
-              <div className="font-semibold text-[var(--bear)] mt-0.5">
-                {fmtPrice(analysis.trade_plan.sl, d)}
-                <span className="text-[9.5px] opacity-75 ml-1">({analysis.trade_plan.risk_pips}p)</span>
-              </div>
-            </div>
-            <div className="elevated-card rounded-xl p-2">
-              <div className="text-[10px] text-[var(--bull)] font-sans">TP1 (1.5R)</div>
-              <div className="font-semibold text-[var(--bull)] mt-0.5">
-                {fmtPrice(analysis.trade_plan.tp1, d)}
-              </div>
-            </div>
-            <div className="elevated-card rounded-xl p-2 border-emerald-500/25">
-              <div className="text-[10px] text-[var(--bull)] font-sans">TP2 ({analysis.trade_plan.rr_tp2}R)</div>
-              <div className="font-semibold text-[var(--bull)] mt-0.5">
-                {fmtPrice(analysis.trade_plan.tp2, d)}
-              </div>
-            </div>
-          </div>
-
-          {/* Compact Position Size Calculator */}
-          <div className="mt-2.5 p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-            <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)] mb-1.5">
-              <span>Risk Lot Calc</span>
-              <span className="font-mono-num text-[var(--text-primary)] font-semibold">
-                {lotSize.toFixed(2)} Lots (${((balance * riskPct) / 100).toFixed(0)} risk)
+            {analysis.trade_plan ? (
+              <span className="text-[10px] font-mono-num font-semibold px-2 py-0.5 rounded-full bg-[var(--ai-soft)] text-indigo-300">
+                R:R 1:{analysis.trade_plan.rr_tp2}
               </span>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              <label className="block">
-                <span className="sr-only">Account Balance</span>
-                <input
-                  type="number"
-                  value={balance}
-                  onChange={(e) => onChangeRisk(Math.max(100, Number(e.target.value) || 0), riskPct)}
-                  className="w-full px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-num text-[11px] focus:outline-none focus:border-indigo-500/40"
-                  placeholder="Balance $"
-                />
-              </label>
-              <label className="block">
-                <span className="sr-only">Risk Percent</span>
-                <div className="relative">
-                  <input
-                    type="number"
-                    step="0.25"
-                    min="0.1"
-                    max="10"
-                    value={riskPct}
-                    onChange={(e) => onChangeRisk(balance, Math.max(0.1, Math.min(10, Number(e.target.value) || 0)))}
-                    className="w-full px-2.5 py-1 pr-6 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-num text-[11px] focus:outline-none focus:border-indigo-500/40"
-                    placeholder="Risk %"
-                  />
-                  <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-[var(--text-muted)]">%</span>
-                </div>
-              </label>
-            </div>
+            ) : (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400">
+                NO SETUP
+              </span>
+            )}
           </div>
 
-          {/* Primary Actions */}
-          <div className="grid grid-cols-3 gap-1.5 mt-2.5">
-            <button
-              onClick={handleSave}
-              disabled={saving}
-              className="flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer disabled:opacity-50"
-            >
-              <BookmarkPlus className="w-3.5 h-3.5" />
-              Save
-            </button>
-            <button
-              onClick={handleCopyPlan}
-              className="flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-[11px] font-medium elevated-card hover:bg-[var(--bg-hover)] transition cursor-pointer"
-            >
-              {copiedPlan ? <Check className="w-3.5 h-3.5 text-[var(--bull)]" /> : <Copy className="w-3.5 h-3.5" />}
-              Copy
-            </button>
-            <button
-              onClick={onOpenAlert}
-              className="flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-[11px] font-medium elevated-card hover:bg-[var(--bg-hover)] transition cursor-pointer"
-            >
-              <Bell className="w-3.5 h-3.5" />
-              Alert
-            </button>
-          </div>
+          {analysis.trade_plan ? (
+            <>
+              <div className="grid grid-cols-2 gap-1.5 text-xs font-mono-num">
+                <div className="elevated-card rounded-xl p-2">
+                  <div className="text-[10px] text-[var(--text-muted)] font-sans">Entry Zone</div>
+                  <div className="font-semibold text-[var(--text-primary)] mt-0.5">
+                    {fmtPrice(analysis.trade_plan.entry, d)}
+                  </div>
+                </div>
+                <div className="elevated-card rounded-xl p-2 border-rose-500/20">
+                  <div className="text-[10px] text-[var(--bear)] font-sans">Stop Loss</div>
+                  <div className="font-semibold text-[var(--bear)] mt-0.5">
+                    {fmtPrice(analysis.trade_plan.sl, d)}
+                    <span className="text-[9.5px] opacity-75 ml-1">({analysis.trade_plan.risk_pips}p)</span>
+                  </div>
+                </div>
+                <div className="elevated-card rounded-xl p-2">
+                  <div className="text-[10px] text-[var(--bull)] font-sans">TP1 (1.5R)</div>
+                  <div className="font-semibold text-[var(--bull)] mt-0.5">
+                    {fmtPrice(analysis.trade_plan.tp1, d)}
+                  </div>
+                </div>
+                <div className="elevated-card rounded-xl p-2 border-emerald-500/25">
+                  <div className="text-[10px] text-[var(--bull)] font-sans">TP2 ({analysis.trade_plan.rr_tp2}R)</div>
+                  <div className="font-semibold text-[var(--bull)] mt-0.5">
+                    {fmtPrice(analysis.trade_plan.tp2, d)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Broker-Accurate Position Size Calculator (never rounds UP above budget) */}
+              <div className="mt-2.5 p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[var(--text-muted)] mb-1.5">
+                  <span>Risk Lot Calc (incl. costs)</span>
+                  {riskResult?.allowed ? (
+                    <span className="font-mono-num text-[var(--text-primary)] font-semibold">
+                      {riskResult.recommended_lots.toFixed(2)} Lots (${riskResult.actual_estimated_loss.toFixed(2)} / {riskResult.actual_risk_pct.toFixed(2)}%)
+                    </span>
+                  ) : (
+                    <span className="font-mono-num text-rose-400 font-semibold">
+                      REFUSED (0.00 Lots)
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="block">
+                    <span className="sr-only">Account Balance</span>
+                    <input
+                      type="number"
+                      min="1"
+                      value={balance}
+                      onChange={(e) => onChangeRisk(Math.max(1, Number(e.target.value) || 0), riskPct)}
+                      className="w-full px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-num text-[11px] focus:outline-none focus:border-indigo-500/40"
+                      placeholder="Balance $"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="sr-only">Risk Percent</span>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0.05"
+                        max="10"
+                        value={riskPct}
+                        onChange={(e) => onChangeRisk(balance, Math.max(0.05, Math.min(10, Number(e.target.value) || 0)))}
+                        className="w-full px-2.5 py-1 pr-6 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-num text-[11px] focus:outline-none focus:border-indigo-500/40"
+                        placeholder="Risk %"
+                      />
+                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-[var(--text-muted)]">%</span>
+                    </div>
+                  </label>
+                </div>
+                {riskResult && !riskResult.allowed && riskResult.reason && (
+                  <p className="mt-1.5 text-[10px] text-rose-400 leading-snug">{riskResult.reason}</p>
+                )}
+              </div>
+
+              {/* Primary Actions */}
+              <div className="grid grid-cols-3 gap-1.5 mt-2.5">
+                <button
+                  onClick={handleSave}
+                  disabled={saving}
+                  className="flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer disabled:opacity-50"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  Save
+                </button>
+                <button
+                  onClick={handleCopyPlan}
+                  className="flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-[11px] font-medium elevated-card hover:bg-[var(--bg-hover)] transition cursor-pointer"
+                >
+                  {copiedPlan ? <Check className="w-3.5 h-3.5 text-[var(--bull)]" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
+                  Copy
+                </button>
+                <button
+                  onClick={onOpenAlert}
+                  className="flex items-center justify-center gap-1.5 py-1.5 rounded-xl text-[11px] font-medium elevated-card hover:bg-[var(--bg-hover)] transition cursor-pointer"
+                >
+                  <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+                  Alert
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="rounded-xl p-3 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] space-y-2">
+              <p>Market bias is <strong>NEUTRAL</strong>. No directional entry, stop loss, or take-profit plan is generated.</p>
+              <button
+                onClick={onOpenAlert}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-medium elevated-card hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+                Set Price Alert
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 3. Confluence Pillars Card */}
-        <div className="glass-panel rounded-2xl p-5">
+        <div className="glass-panel rounded-2xl p-4 sm:p-5">
           <div className="flex items-center justify-between mb-3">
             <span className="text-xs font-semibold">Confluence Breakdown</span>
             <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
-              OOS {analysis.prediction.model.oos_accuracy.toFixed(1)}%
+              {analysis.prediction.model.ready && analysis.prediction.model.oos_accuracy !== null
+                ? `OOS ${analysis.prediction.model.oos_accuracy.toFixed(1)}%`
+                : 'ML Unavailable'}
             </span>
           </div>
 

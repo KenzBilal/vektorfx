@@ -170,7 +170,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify 
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input ref={fileRef} type="file" accept=".csv,.txt" className="hidden" onChange={handleUpload} />
           <button
             onClick={() => fileRef.current?.click()}
@@ -194,15 +194,21 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify 
         <div className="glass-panel rounded-2xl p-4 text-xs text-amber-400 border-amber-500/30">{result.error}</div>
       )}
 
+      {result && !result.error && result.is_synthetic && (
+        <div className="glass-panel rounded-2xl px-4 py-2.5 text-xs bg-amber-500/10 text-amber-300 border-amber-500/30">
+          <strong>SYNTHETIC DEMO SIMULATION:</strong> Metrics below are computed on generated demo candles — NOT real-market evidence. Import an MT5 CSV or connect live MT5 history to evaluate real data.
+        </div>
+      )}
+
       {/* KPI Strip */}
       {m && m.total_trades !== undefined && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {[
-            { label: 'Win Rate', value: `${m.win_rate}%`, accent: m.win_rate >= 45 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-            { label: 'Profit Factor', value: m.profit_factor.toFixed(2), accent: m.profit_factor >= 1.2 ? 'text-[var(--bull)]' : 'text-[var(--text-primary)]' },
-            { label: 'Expected R', value: `${m.expected_r >= 0 ? '+' : ''}${m.expected_r}R`, accent: m.expected_r >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-            { label: 'Net Return', value: `${m.total_return_pct >= 0 ? '+' : ''}${m.total_return_pct}%`, accent: m.total_return_pct >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-            { label: 'Max Drawdown', value: `${m.max_drawdown_pct}%`, accent: 'text-[var(--bear)]' },
+            { label: 'Win Rate', value: `${m.win_rate ?? 0}%`, accent: (m.win_rate ?? 0) >= 45 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
+            { label: 'Profit Factor', value: (m.profit_factor ?? 0).toFixed(2), accent: (m.profit_factor ?? 0) >= 1.2 ? 'text-[var(--bull)]' : 'text-[var(--text-primary)]' },
+            { label: 'Expected R', value: `${(m.expected_r ?? 0) >= 0 ? '+' : ''}${m.expected_r ?? 0}R`, accent: (m.expected_r ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
+            { label: 'Net Return', value: `${(m.total_return_pct ?? 0) >= 0 ? '+' : ''}${m.total_return_pct ?? 0}%`, accent: (m.total_return_pct ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
+            { label: 'Max Drawdown', value: `${m.max_drawdown_pct ?? 0}%`, accent: 'text-[var(--bear)]' },
             { label: 'Setups Tested', value: String(m.total_trades), accent: 'text-[var(--text-primary)]' },
           ].map((k) => (
             <div key={k.label} className="glass-panel rounded-2xl p-4">
@@ -213,12 +219,26 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify 
         </div>
       )}
 
+      {result && !result.error && (result.costs || (result.limitations && result.limitations.length > 0)) && (
+        <div className="glass-panel rounded-2xl p-4 text-[11px] text-[var(--text-secondary)] space-y-1.5">
+          {result.costs && (
+            <div className="font-mono-num text-[var(--text-primary)]">
+              Costs modeled (round-trip): spread {result.costs.spread_pips}p · slippage {result.costs.slippage_pips}p · comm ${result.costs.commission_per_lot_rt}/lot · total drag {result.costs.total_cost_r}R
+              {m?.baseline_buy_hold_pct !== undefined ? ` · Buy&Hold ${m.baseline_buy_hold_pct >= 0 ? '+' : ''}${m.baseline_buy_hold_pct}%` : ''}
+            </div>
+          )}
+          {result.limitations?.map((lim, idx) => (
+            <div key={idx} className="text-[var(--text-muted)]">• {lim}</div>
+          ))}
+        </div>
+      )}
+
       {/* Equity Curve + Feature Importance */}
       {result && !result.error && (
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-4">
           <div className="glass-panel rounded-2xl p-5">
             <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <FlaskConical className="w-4 h-4 text-[var(--ai-cyan)]" />
                 <h3 className="text-sm font-semibold">Out-of-Sample Equity Curve</h3>
               </div>
@@ -241,20 +261,26 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify 
               Top drivers in the RandomForest + GradientBoosting ensemble
             </p>
             <div className="space-y-2.5">
-              {result.feature_importance.map((fi) => (
-                <div key={fi.key}>
-                  <div className="flex justify-between text-[11px] mb-1">
-                    <span className="text-[var(--text-secondary)]">{fi.feature}</span>
-                    <span className="font-mono-num font-semibold text-[var(--ai-cyan)]">{fi.importance.toFixed(1)}%</span>
+              {result.feature_importance.length > 0 ? (
+                result.feature_importance.map((fi) => (
+                  <div key={fi.key}>
+                    <div className="flex justify-between text-[11px] mb-1">
+                      <span className="text-[var(--text-secondary)]">{fi.feature}</span>
+                      <span className="font-mono-num font-semibold text-[var(--ai-cyan)]">{fi.importance.toFixed(1)}%</span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-500/15 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-sky-400"
+                        style={{ width: `${Math.min(100, fi.importance * 4.5)}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="h-1.5 rounded-full bg-slate-500/15 overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-sky-400"
-                      style={{ width: `${Math.min(100, fi.importance * 4.5)}%` }}
-                    />
-                  </div>
+                ))
+              ) : (
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  Unavailable — requires a trained ML fold on the Python backend with sufficient bars.
                 </div>
-              ))}
+              )}
             </div>
           </div>
         </div>

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Bell, Cable, Check, Copy, Download, Link2, Radio, Send, Trash2 } from 'lucide-react';
 import type { AlertRecord, AppSettings, DataMode, MT5Status } from '../types';
-import { api, fmtPrice, getBackendUrl, getBridgeDownloadUrl, setBackendUrl } from '../api';
+import { api, hasLiveBackend, fmtPrice, getAdminToken, getBackendUrl, getBridgeDownloadUrl, getReadToken, setAdminToken, setBackendUrl, setReadToken } from '../api';
 
 interface BridgeViewProps {
   status: MT5Status | null;
@@ -23,17 +23,25 @@ export function BridgeView({
   onNotify,
 }: BridgeViewProps) {
   const [webhookUrl, setWebhookUrl] = useState(settings?.webhook_url ?? '');
-  const [bridgeKey, setBridgeKey] = useState(settings?.bridge_key ?? '');
+  const [readTokInput, setReadTokInput] = useState(getReadToken());
+  const [adminTokInput, setAdminTokInput] = useState(getAdminToken());
   const [apiBaseInput, setApiBaseInput] = useState(getBackendUrl());
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [testingHook, setTestingHook] = useState(false);
 
   const backendTarget = apiBaseInput.trim().replace(/\/$/, '') || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000');
-  const pyCmd = `python mt5_windows_connector.py --url ${backendTarget}${bridgeKey ? ` --api-key ${bridgeKey}` : ''}`;
+  const pyCmd = `python mt5_windows_connector.py --url ${backendTarget}`;
 
   const handleSaveBackendUrl = () => {
-    setBackendUrl(apiBaseInput);
-    onNotify(apiBaseInput.trim() ? 'Backend URL saved — reloading to connect…' : 'Switched to standalone browser engine — reloading…');
+    try {
+      setBackendUrl(apiBaseInput);
+    } catch {
+      onNotify('Use an HTTPS backend or a loopback URL without credentials, query or fragment.');
+      return;
+    }
+    setReadToken(readTokInput);
+    setAdminToken(adminTokInput);
+    onNotify(apiBaseInput.trim() ? 'Backend URL & session tokens saved — reloading…' : 'Switched to standalone browser mode — reloading…');
     setTimeout(() => window.location.reload(), 650);
   };
 
@@ -45,6 +53,10 @@ export function BridgeView({
   };
 
   const handleMode = async (mode: DataMode) => {
+    if (mode !== 'DEMO' && !(await hasLiveBackend())) {
+      onNotify('Connect a backend or open the Arch reader first.');
+      return;
+    }
     await onUpdateSettings({ data_mode: mode });
     onRefreshStatus();
     onNotify(`Switched data mode to ${mode}`);
@@ -54,9 +66,8 @@ export function BridgeView({
     await onUpdateSettings({
       webhook_url: webhookUrl,
       webhook_enabled: Boolean(webhookUrl.trim()),
-      bridge_key: bridgeKey,
     });
-    onNotify('Bridge & webhook settings saved');
+    onNotify('Webhook settings saved');
   };
 
   const handleTestHook = async () => {
@@ -74,6 +85,9 @@ export function BridgeView({
 
   return (
     <div className="space-y-4 animate-fade-up">
+      <a href="#mt5" className="block glass-panel rounded-2xl p-5 text-sm text-[var(--ai-cyan)]">
+        Open Arch MT5 reader · quotes and closed candles only →
+      </a>
       {/* Live FastAPI Backend Connector (for connecting Vercel UI to your live MT5 server) */}
       <div className="glass-panel rounded-2xl p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -86,22 +100,47 @@ export function BridgeView({
           </span>
         </div>
         <p className="text-[11px] text-[var(--text-muted)] mb-3">
-          When hosted on Vercel without a backend URL, VektorFX runs live in standalone browser mode (demo stream + CSV backtesting + local journal). Paste your FastAPI server URL below (e.g. Cloudflare Tunnel, Railway, or Render) to connect your live MetaTrader 5 terminal & scikit-learn engine.
+          When hosted on Vercel without a backend URL, VektorFX runs live in standalone browser mode (synthetic demo stream + CSV backtesting + local journal). Paste your authenticated HTTPS FastAPI server URL below (never expose an unauthenticated tunnel) to connect your live MetaTrader 5 terminal & scikit-learn engine.
         </p>
-        <div className="flex flex-wrap gap-2">
-          <input
-            type="url"
-            value={apiBaseInput}
-            onChange={(e) => setApiBaseInput(e.target.value)}
-            placeholder="https://your-mt5-backend.example.com"
-            className="flex-1 min-w-[220px] px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-num text-xs focus:outline-none focus:border-indigo-500/40"
-          />
-          <button
-            onClick={handleSaveBackendUrl}
-            className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer"
-          >
-            Connect & Reload
-          </button>
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="url"
+              aria-label="Backend API URL"
+              value={apiBaseInput}
+              onChange={(e) => {
+                setApiBaseInput(e.target.value);
+                setReadTokInput('');
+                setAdminTokInput('');
+              }}
+              placeholder="https://your-authenticated-backend.example.com"
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-num text-xs focus:outline-none focus:border-indigo-500/40"
+            />
+            <button
+              onClick={handleSaveBackendUrl}
+              className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer"
+            >
+              Connect & Reload
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="password"
+              aria-label="Read-only bearer token"
+              value={readTokInput}
+              onChange={(e) => setReadTokInput(e.target.value)}
+              placeholder="Read token for market stream"
+              className="w-full min-w-0 px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-num text-[11px] focus:outline-none focus:border-indigo-500/40"
+            />
+            <input
+              type="password"
+              aria-label="Admin bearer token"
+              value={adminTokInput}
+              onChange={(e) => setAdminTokInput(e.target.value)}
+              placeholder="Admin token (for signals/alerts/settings)"
+              className="w-full min-w-0 px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-num text-[11px] focus:outline-none focus:border-indigo-500/40"
+            />
+          </div>
         </div>
       </div>
 
@@ -123,7 +162,7 @@ export function BridgeView({
               className={`w-2 h-2 rounded-full ${status?.connected ? 'bg-emerald-400 animate-pulse-dot' : 'bg-slate-500'}`}
             />
             {status?.connected
-              ? `MT5 Connected (${status.broker || status.client})`
+              ? 'MT5 connected'
               : 'Waiting for MT5 Bridge'}
           </span>
         </div>
@@ -225,19 +264,22 @@ export function BridgeView({
             <p className="text-xs text-[var(--text-muted)] mb-4">
               Uses the official Windows-native <code>MetaTrader5</code> Python package to push live ticks and history without touching MQL5 WebRequest settings.
             </p>
-            <div className="space-y-2 mb-4">
-              <div className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono-num text-[11px] flex items-center justify-between gap-2">
-                <code className="truncate">pip install MetaTrader5 httpx</code>
-                <button onClick={() => copyText('pip install MetaTrader5 httpx', 'pip')} className="text-[var(--text-muted)] hover:text-white cursor-pointer">
+            <div className="space-y-2 mb-4 min-w-0">
+              <div className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono-num text-[11px] flex items-center justify-between gap-2 min-w-0">
+                <code className="truncate min-w-0">pip install MetaTrader5 httpx</code>
+                <button onClick={() => copyText('pip install MetaTrader5 httpx', 'pip')} className="shrink-0 text-[var(--text-muted)] hover:text-white cursor-pointer">
                   {copiedCmd === 'pip' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 </button>
               </div>
-              <div className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono-num text-[11px] flex items-center justify-between gap-2">
-                <code className="truncate">{pyCmd}</code>
-                <button onClick={() => copyText(pyCmd, 'py')} className="text-[var(--text-muted)] hover:text-white cursor-pointer">
+              <div className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono-num text-[11px] flex items-center justify-between gap-2 min-w-0">
+                <code className="truncate min-w-0">{pyCmd}</code>
+                <button onClick={() => copyText(pyCmd, 'py')} className="shrink-0 text-[var(--text-muted)] hover:text-white cursor-pointer">
                   {copiedCmd === 'py' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 </button>
               </div>
+              <p className="text-[10px] text-[var(--text-muted)]">
+                Set <code>VEKTORFX_BRIDGE_KEY</code> in the environment before running against a remote backend (required for non-loopback URLs).
+              </p>
             </div>
           </div>
           <a
@@ -276,7 +318,7 @@ export function BridgeView({
                   const d = sym === 'XAUUSD' ? 2 : 5;
                   return (
                     <tr key={sym} className="border-b border-[var(--border-subtle)]/50">
-                      <td className="py-2 pr-3 font-semibold">{sym}</td>
+                      <td className="py-2 pr-3 font-semibold">{sym} · {info.broker_symbol ?? '—'} {info.is_stale ? 'STALE' : ''}</td>
                       <td className="py-2 pr-3">{fmtPrice(info.last_bid, d)}</td>
                       <td className="py-2 pr-3">{fmtPrice(info.last_ask, d)}</td>
                       <td className="py-2 pr-3">{info.spread_pips !== null ? `${info.spread_pips}p` : '—'}</td>
@@ -296,27 +338,22 @@ export function BridgeView({
             <Bell className="w-4 h-4 text-[var(--ai-cyan)]" />
             <h3 className="text-sm font-semibold">Alerts & Bridge Security</h3>
           </div>
-          <div>
-            <label className="block text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-              Optional Bridge X-API-Key
-            </label>
-            <input
-              type="text"
-              value={bridgeKey}
-              onChange={(e) => setBridgeKey(e.target.value)}
-              placeholder="Leave blank for open local dev"
-              className="w-full px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-num text-xs focus:outline-none focus:border-indigo-500/40"
-            />
+          <div className="text-[11px] text-[var(--text-muted)] p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+            Bridge key status:{' '}
+            <strong className="text-[var(--text-primary)]">
+              {settings?.bridge_key_configured ? 'Configured via VEKTORFX_BRIDGE_KEY env' : 'Not set (loopback dev only)'}
+            </strong>
+            . Secrets are never returned to the browser.
           </div>
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-              Discord / Telegram Webhook URL
+              Allowlisted HTTPS Webhook URL (Discord / Telegram)
             </label>
             <input
               type="url"
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
-              placeholder="https://discord.com/api/webhooks/..."
+              placeholder={settings?.webhook_url_configured ? 'Configured (enter new URL to replace)' : 'https://discord.com/api/webhooks/...'}
               className="w-full px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs focus:outline-none focus:border-indigo-500/40"
             />
           </div>
