@@ -242,22 +242,39 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
         </div>
       )}
 
-      {/* Single compact KPI strip */}
+      {/* Plain-English takeaway sentence + single compact KPI strip */}
       {m && m.total_trades !== undefined && (
-        <section className="panel grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)]">
-          {[
-            { label: 'Trades', value: String(m.total_trades), tone: 'text-[var(--text-primary)]' },
-            { label: 'Win rate', value: `${m.win_rate ?? 0}%`, tone: (m.win_rate ?? 0) >= 45 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-            { label: 'Profit factor', value: (m.profit_factor ?? 0).toFixed(2), tone: (m.profit_factor ?? 0) >= 1.2 ? 'text-[var(--bull)]' : 'text-[var(--text-primary)]' },
-            { label: 'Expectancy', value: `${(m.expected_r ?? 0) >= 0 ? '+' : ''}${m.expected_r ?? 0}R`, tone: (m.expected_r ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-            { label: 'Net return', value: `${(m.total_return_pct ?? 0) >= 0 ? '+' : ''}${m.total_return_pct ?? 0}%`, tone: (m.total_return_pct ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-            { label: 'Max drawdown', value: `${m.max_drawdown_pct ?? 0}%`, tone: 'text-[var(--bear)]' },
-          ].map((k) => (
-            <div key={k.label} className="p-3.5">
-              <div className="text-[11px] text-[var(--text-muted)]">{k.label}</div>
-              <div className={`font-mono-num text-[17px] font-semibold mt-0.5 ${k.tone}`}>{k.value}</div>
-            </div>
-          ))}
+        <section className="panel overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] text-[13px] text-[var(--text-secondary)]">
+            {m.total_trades === 0 ? (
+              'No setups met your filters on this history window. Try lowering minimum confluence.'
+            ) : (
+              <>
+                Across <strong className="text-[var(--text-primary)]">{m.total_trades} simulated trades</strong>, this rule finished{' '}
+                <strong className={(m.total_return_pct ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]'}>
+                  {(m.total_return_pct ?? 0) >= 0 ? '+' : ''}
+                  {m.total_return_pct ?? 0}%
+                </strong>{' '}
+                after costs, with a <strong className="text-[var(--text-primary)]">{m.win_rate ?? 0}% win rate</strong> and{' '}
+                <strong className="text-[var(--text-primary)]">{m.max_drawdown_pct ?? 0}% worst drop</strong>.
+              </>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)]">
+            {[
+              { label: 'Trades', value: String(m.total_trades), tone: 'text-[var(--text-primary)]' },
+              { label: 'Win rate', value: `${m.win_rate ?? 0}%`, tone: (m.win_rate ?? 0) >= 45 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
+              { label: 'Profit factor', value: (m.profit_factor ?? 0).toFixed(2), tone: (m.profit_factor ?? 0) >= 1.2 ? 'text-[var(--bull)]' : 'text-[var(--text-primary)]' },
+              { label: 'Expectancy', value: `${(m.expected_r ?? 0) >= 0 ? '+' : ''}${m.expected_r ?? 0}R`, tone: (m.expected_r ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
+              { label: 'Net return', value: `${(m.total_return_pct ?? 0) >= 0 ? '+' : ''}${m.total_return_pct ?? 0}%`, tone: (m.total_return_pct ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
+              { label: 'Max drawdown', value: `${m.max_drawdown_pct ?? 0}%`, tone: 'text-[var(--bear)]' },
+            ].map((k) => (
+              <div key={k.label} className="p-3.5">
+                <div className="text-[11px] text-[var(--text-muted)]">{k.label}</div>
+                <div className={`font-mono-num text-[17px] font-semibold mt-0.5 ${k.tone}`}>{k.value}</div>
+              </div>
+            ))}
+          </div>
         </section>
       )}
 

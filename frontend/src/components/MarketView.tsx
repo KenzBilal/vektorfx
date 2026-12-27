@@ -1,12 +1,29 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft } from 'lucide-react';
+import {
+  ArrowLeft,
+  CandlestickChart,
+  Compass,
+  FlaskConical,
+  List,
+  Moon,
+  Sun,
+} from 'lucide-react';
 import { fmtPrice } from '../api';
 import { useMarket } from '../useMarket';
 import { LOCAL_PAIRS, LOCAL_TFS, localEngine } from '../localEngine';
 import {
-  connection, LOCAL_ORIGIN, LOCAL_READER, marketLive, readAnalysis, readBacktest, sessionRejected,
-  type Connection, type Snapshot,
+  connection,
+  LOCAL_ORIGIN,
+  LOCAL_READER,
+  marketLive,
+  readAnalysis,
+  readBacktest,
+  sessionRejected,
+  type Connection,
+  type Snapshot,
 } from '../market';
+import { deriveMarketStatus } from '../plainLanguage';
+import { DecisionView } from './DecisionView';
 import { AnalyzeView } from './AnalyzeView';
 import { BacktestView } from './BacktestView';
 import type { AnalysisResponse, PairSymbol, Timeframe } from '../types';
@@ -29,69 +46,91 @@ export function MarketConnect({
   const [token, setToken] = useState('');
   const [error, setError] = useState('');
 
-  return (
-    <section className="panel p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
-          Arch Linux · MT5 read-only reader
-        </h2>
-        <StatusBadge label={active ? 'Session active' : 'Disconnected'} tone={active ? 'bull' : 'neutral'} dot />
+  if (active) {
+    return (
+      <div className="flex items-center justify-between gap-3 px-1">
+        <span className="text-[12px] text-[var(--text-muted)]">
+          Read-only MetaTrader 5 session · No trading actions enabled
+        </span>
+        <button type="button" className="btn-secondary min-h-[32px]" onClick={onExit}>
+          Disconnect
+        </button>
       </div>
-      <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed max-w-2xl">
-        Uses <code className="font-mono-num">VektorFX_Spool.mq5</code> with an investor login. Quotes, closed bars and read-only analysis.{' '}
-        {local
-          ? 'Enter the session token from the local reader on port 8767.'
-          : 'Use only your trusted HTTPS reader. Reloading clears the token.'}
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
-        {!local && !active && (
-          <input
-            aria-label="Reader HTTPS origin"
-            className="field-input font-mono-num sm:max-w-[280px]"
-            placeholder="https://reader.example.org"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-          />
+    );
+  }
+
+  return (
+    <section className="panel p-5 sm:p-6 max-w-lg mx-auto my-6 sm:my-12 space-y-4">
+      <div className="space-y-1.5">
+        <StatusBadge label="Read-only MT5" tone="neutral" dot />
+        <h2 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)] pt-1">
+          Connect your MetaTrader 5 feed
+        </h2>
+        <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">
+          Enter your trusted reader address and session token to view live prices, decisions, and closed-bar analysis. No orders can be placed from here.
+        </p>
+      </div>
+
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          try {
+            onConnect(connection(url.trim(), token.trim(), location.origin));
+            setToken('');
+            setError('');
+          } catch {
+            setError('Check the HTTPS reader address and your current 43-character session token.');
+          }
+        }}
+      >
+        {!local && (
+          <div>
+            <label htmlFor="reader-origin" className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
+              Reader HTTPS origin
+            </label>
+            <input
+              id="reader-origin"
+              aria-label="Reader HTTPS origin"
+              className="field-input font-mono-num min-h-[40px]"
+              placeholder="https://reader.example.org"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+            />
+          </div>
         )}
-        {!active && (
+        <div>
+          <label htmlFor="reader-token" className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
+            Session token
+          </label>
           <input
+            id="reader-token"
             aria-label="Session token"
-            className="field-input font-mono-num sm:max-w-[280px]"
+            className="field-input font-mono-num min-h-[40px]"
             type="password"
             autoComplete="off"
-            placeholder="Session token"
+            placeholder="Paste current session token"
             value={token}
             onChange={(e) => setToken(e.target.value)}
           />
-        )}
-        {!active && (
-          <button
-            type="button"
-            className="btn-primary min-h-[36px]"
-            onClick={() => {
-              try {
-                onConnect(connection(url.trim(), token.trim(), location.origin));
-                setToken('');
-                setError('');
-              } catch {
-                setError('Check the HTTPS origin and current session token.');
-              }
-            }}
-          >
-            Connect read-only
-          </button>
-        )}
-        {active && (
-          <button type="button" className="btn-secondary min-h-[36px]" onClick={onExit}>
-            Disconnect
-          </button>
-        )}
-      </div>
+        </div>
+        <button type="submit" className="btn-primary w-full min-h-[42px]">
+          Connect read-only
+        </button>
+      </form>
+
       {(error || expired) && (
-        <p role="alert" className="text-[12px] text-[var(--gold)]">
+        <p role="alert" className="text-[12px] text-[var(--gold)] leading-snug">
           {error || sessionRejected}
         </p>
       )}
+
+      <p className="text-[11px] text-[var(--text-muted)] pt-2 border-t border-[var(--border-subtle)] leading-relaxed">
+        Uses <code className="font-mono-num">VektorFX_Spool.mq5</code> (FILE_COMMON).{' '}
+        {local
+          ? 'Local reader expected on port 8767.'
+          : 'Tokens stay in memory only and clear on reload.'}
+      </p>
     </section>
   );
 }
@@ -139,43 +178,56 @@ export function MarketView({
     [symbol, timeframe, rows, digits]
   );
 
-  const cards = (overview ? LOCAL_PAIRS : [symbol]).map((pair) => {
-    const q = data?.quotes[pair];
-    const fresh = q?.state === 'fresh';
-    const stateLabel = q?.state ?? (data?.state === 'connected' ? 'waiting' : data?.state ?? 'offline');
+  if (overview) {
     return (
-      <button
-        key={pair}
-        type="button"
-        onClick={() => onPair(pair)}
-        className={`panel p-3.5 min-w-0 text-left space-y-1.5 transition cursor-pointer hover:border-[var(--border-strong)] ${
-          !overview && pair === symbol ? 'bg-[var(--bg-surface)]' : ''
-        }`}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[13px] font-semibold text-[var(--text-primary)]">{pair}</span>
-          <StatusBadge label={stateLabel} tone={fresh ? 'bull' : 'warn'} />
-        </div>
-        {q ? (
-          <>
-            <div className="font-mono-num text-[12.5px] text-[var(--text-primary)]">
-              Bid {fmtPrice(q.bid, q.digits)} · Ask {fmtPrice(q.ask, q.digits)}
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)]">
-              {q.alias} · Session {q.session} · {q.age_seconds}s old
-            </div>
-          </>
-        ) : (
-          <div className="text-[11px] text-[var(--text-muted)]">Waiting for quote snapshot…</div>
-        )}
-      </button>
+      <section className="panel divide-y divide-[var(--border-subtle)] overflow-hidden">
+        {LOCAL_PAIRS.map((pair) => {
+          const q = data?.quotes[pair];
+          const fresh = q?.state === 'fresh';
+          const stateLabel = q?.state ?? (data?.state === 'connected' ? 'waiting' : data?.state ?? 'offline');
+          return (
+            <button
+              key={pair}
+              type="button"
+              onClick={() => onPair(pair)}
+              className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[14px] font-semibold text-[var(--text-primary)]">{pair}</span>
+                  <StatusBadge label={stateLabel} tone={fresh ? 'bull' : 'warn'} />
+                </div>
+                {q ? (
+                  <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 truncate">
+                    {q.alias} · Session {q.session} · {q.age_seconds}s old
+                  </div>
+                ) : (
+                  <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5">Waiting for quote snapshot…</div>
+                )}
+              </div>
+              <div className="text-right font-mono-num shrink-0">
+                {q ? (
+                  <>
+                    <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {fmtPrice(q.bid, q.digits)}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Ask {fmtPrice(q.ask, q.digits)}
+                    </div>
+                  </>
+                ) : (
+                  <span className="text-[12px] text-[var(--text-muted)]">—</span>
+                )}
+              </div>
+            </button>
+          );
+        })}
+      </section>
     );
-  });
-
-  if (overview) return <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">{cards}</div>;
+  }
 
   return (
-    <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_328px] items-start">
+    <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px] items-start">
       <section className="panel overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)]">
           <div className="flex items-center gap-0.5 p-0.5 rounded-[5px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
@@ -185,7 +237,7 @@ export function MarketView({
                 type="button"
                 onClick={() => onFrame(tf)}
                 aria-pressed={tf === timeframe}
-                className={`px-2 py-1 rounded-[3px] text-[11px] font-medium cursor-pointer transition ${
+                className={`px-2.5 min-h-[30px] rounded-[3px] text-[11.5px] font-medium cursor-pointer transition ${
                   tf === timeframe
                     ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'
@@ -195,34 +247,53 @@ export function MarketView({
               </button>
             ))}
           </div>
-          <span className="text-[11px] text-[var(--text-muted)]">
+          <span className="text-[11.5px] text-[var(--text-muted)]">
             Closed bars · {data?.history.state ?? 'waiting'}
           </span>
         </div>
         {chart ? (
-          <div className="h-[380px] sm:h-[480px]">
+          <div className="h-[380px] sm:h-[490px]">
             <ProChart key={symbol + timeframe} analysis={chart} theme={theme} overlays={overlays} />
           </div>
         ) : (
-          <p className="p-6 text-[12px] text-[var(--text-muted)]">
+          <p className="p-6 text-[13px] text-[var(--text-muted)]">
             Waiting for {symbol} {timeframe} history from MT5.
           </p>
         )}
       </section>
 
-      <aside className="space-y-3">
-        {cards}
-        <div className="panel p-4 text-[11.5px] text-[var(--text-secondary)] space-y-1.5 leading-relaxed">
-          <div className="font-semibold text-[var(--text-primary)]">MT5 · FILE_COMMON · Read-only</div>
-          <p>
-            Server offset: <span className="font-mono-num">{data?.offset_minutes ?? '—'}</span> min. History is restricted to the verified offset window.
-          </p>
+      <aside className="panel p-4 text-[12px] text-[var(--text-secondary)] space-y-2.5 leading-relaxed">
+        <div className="font-semibold text-[var(--text-primary)]">{symbol} quote details</div>
+        {current ? (
+          <div className="space-y-1 font-mono-num text-[12px]">
+            <div className="flex justify-between">
+              <span className="font-sans text-[var(--text-muted)]">Bid</span>
+              <span>{fmtPrice(current.bid, current.digits)}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-[var(--text-muted)]">Ask</span>
+              <span>{fmtPrice(current.ask, current.digits)}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-[var(--text-muted)]">Broker symbol</span>
+              <span>{current.alias}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="font-sans text-[var(--text-muted)]">Age</span>
+              <span>{current.age_seconds}s</span>
+            </div>
+          </div>
+        ) : (
+          <p className="text-[var(--text-muted)]">Waiting for quote snapshot…</p>
+        )}
+        <div className="pt-2.5 border-t border-[var(--border-subtle)] text-[11.5px] text-[var(--text-muted)] space-y-1">
+          <p>MT5 · FILE_COMMON · Read-only</p>
+          <p>Server offset: {data?.offset_minutes ?? '—'} min.</p>
           {rows?.length ? (
-            <p className="font-mono-num text-[11px] text-[var(--text-muted)]">
-              Last closed bar: {new Date(rows[rows.length - 1].time * 1000).toISOString()}
+            <p className="font-mono-num text-[11px]">
+              Last closed bar: {new Date(rows[rows.length - 1].time * 1000).toISOString().slice(0, 16)}Z
             </p>
           ) : null}
-          <p className="text-[var(--text-muted)]">Volume counts ticks. Sessions follow the weekly quote schedule.</p>
         </div>
       </aside>
     </div>
@@ -230,26 +301,43 @@ export function MarketView({
 }
 
 // Remount on a new export revision, not on every bid/ask update.
-function ReaderAnalysis({ data, session, selectFrame, sizing, setSizing }: {
+function ReaderAnalysis({
+  mode,
+  data,
+  session,
+  theme,
+  selectFrame,
+  onOpenChart,
+  onReconnect,
+  sizing,
+  setSizing,
+}: {
+  mode: 'Decision' | 'Analysis';
   sizing: { balance: number; risk: number };
   setSizing: (value: { balance: number; risk: number }) => void;
   data: Snapshot;
   session: Connection;
+  theme: 'dark' | 'light';
   selectFrame: (tf: Timeframe) => void;
+  onOpenChart: () => void;
+  onReconnect: () => void;
 }) {
   const [input, setInput] = useState(data);
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
   const [error, setError] = useState('');
   const { balance, risk } = sizing;
   const quote = data.quotes[data.symbol]!;
+
   useEffect(() => {
     let stopped = false;
     const timer = window.setTimeout(() => {
-      readAnalysis(session, input).then(result => {
-        if (!stopped) setAnalysis(result);
-      }).catch(() => {
-        if (!stopped) setError('MT5 analysis unavailable. Check the reader and retry.');
-      });
+      readAnalysis(session, input)
+        .then((result) => {
+          if (!stopped) setAnalysis(result);
+        })
+        .catch(() => {
+          if (!stopped) setError('MT5 analysis unavailable. Check the reader and retry.');
+        });
     }, 0);
     return () => {
       stopped = true;
@@ -257,96 +345,220 @@ function ReaderAnalysis({ data, session, selectFrame, sizing, setSizing }: {
     };
   }, [session, input]);
 
+  const spreadPips = analysis ? (quote.ask - quote.bid) / analysis.pip_size : undefined;
+  const status = deriveMarketStatus({
+    source: 'MT5',
+    isSynthetic: false,
+    isLive: marketLive(data),
+    isStale: quote.state !== 'fresh' || data.history.state !== 'available',
+    marketClosed: quote.session === 'closed',
+    hasError: Boolean(error && !analysis),
+  });
+
+  if (mode === 'Decision') {
+    return (
+      <DecisionView
+        symbol={data.symbol}
+        timeframe={data.timeframe}
+        analysis={analysis}
+        analysisError={error || null}
+        status={status}
+        mtf={null}
+        signals={[]}
+        loading={!analysis && !error}
+        theme={theme}
+        livePrice={quote.bid}
+        spreadPips={spreadPips}
+        balance={balance}
+        riskPct={risk}
+        onChangeRisk={(balance, risk) => setSizing({ balance, risk })}
+        onSelectTimeframe={selectFrame}
+        onRefresh={() => {
+          setError('');
+          setAnalysis(null);
+          setInput({ ...data });
+        }}
+        onOpenCharts={onOpenChart}
+        onOpenConnections={onReconnect}
+        onNotify={() => {}}
+        fallbackPrice={quote.bid}
+        fallbackDigits={quote.digits}
+      />
+    );
+  }
+
   return (
     <AnalyzeView
       symbol={data.symbol}
       timeframe={data.timeframe}
-      theme="dark"
+      theme={theme}
       analysis={analysis}
       analysisError={error}
       loading={!analysis && !error}
       mtf={null}
       signals={[]}
-      spreadPips={analysis ? (quote.ask - quote.bid) / analysis.pip_size : undefined}
+      spreadPips={spreadPips}
       balance={balance}
       riskPct={risk}
       onChangeRisk={(balance, risk) => setSizing({ balance, risk })}
       onSelectTimeframe={selectFrame}
-      onRefresh={() => { setError(''); setAnalysis(null); setInput({ ...data }); }}
-      onOpenConnections={() => window.scrollTo(0, 0)}
+      onRefresh={() => {
+        setError('');
+        setAnalysis(null);
+        setInput({ ...data });
+      }}
+      onOpenConnections={onReconnect}
       onNotify={() => {}}
     />
   );
 }
 
-function ConnectedMarket({ session }: { session: Connection }) {
+type ReaderTab = 'Decision' | 'Analysis' | 'Backtest' | 'Quotes';
+
+const READER_TABS: Array<{ id: ReaderTab; label: string; icon: typeof Compass }> = [
+  { id: 'Decision', label: 'Decision', icon: Compass },
+  { id: 'Analysis', label: 'Chart', icon: CandlestickChart },
+  { id: 'Backtest', label: 'Backtest', icon: FlaskConical },
+  { id: 'Quotes', label: 'Quotes', icon: List },
+];
+
+function ConnectedMarket({
+  session,
+  theme,
+  onExit,
+}: {
+  session: Connection;
+  theme: 'dark' | 'light';
+  onExit: () => void;
+}) {
   const [symbol, selectPair] = useState<PairSymbol>('XAUUSD');
   const [frame, selectFrame] = useState<Timeframe>('H1');
   const { data, reader, error } = useMarket(session, symbol, frame);
   const quote = data?.quotes[symbol];
-  const [view, setView] = useState<'Analysis' | 'Backtest' | 'Chart'>('Analysis');
+  const [view, setView] = useState<ReaderTab>('Decision');
   const [notice, setNotice] = useState('');
   const [sizing, setSizing] = useState({ balance: 10000, risk: 1 });
-  const live = data && marketLive(data);
+  const live = Boolean(data && marketLive(data));
   const minimum = view === 'Backtest' ? 200 : 80;
-  const ready = live && data.history.revision && data.history.bars.length >= minimum;
-  const label = quote?.session === 'closed' ? 'Market closed' : live ? 'MT5 live' : 'MT5 stale';
+  const ready = Boolean(live && data?.history.revision && data.history.bars.length >= minimum);
+
+  const statusMeta = deriveMarketStatus({
+    source: 'MT5',
+    isSynthetic: false,
+    isLive: live,
+    isStale: Boolean(data && !live && quote?.session !== 'closed'),
+    marketClosed: quote?.session === 'closed',
+    hasError: Boolean(error && !data),
+  });
+
+  const fallbackChart = useMemo(
+    () =>
+      data?.history.bars.length && quote?.digits !== undefined
+        ? {
+            symbol,
+            timeframe: frame,
+            digits: quote.digits,
+            bars: localEngine.enrichBars(data.history.bars, quote.digits).bars,
+          }
+        : null,
+    [data, quote, symbol, frame]
+  );
 
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">{symbol}</h2>
-          <StatusBadge label={label} tone={live ? 'bull' : 'warn'} dot pulse={!!live} />
-          <span className="text-[11px] text-[var(--text-muted)]">
-            MT5 · FILE_COMMON · {data?.state ?? 'waiting'} · {frame} · {data?.history.bars.length ?? 0} closed bars
-            {data && ` · ${data.history.state}`}
-          </span>
+    <div className="space-y-4 pb-16 lg:pb-0">
+      {/* Compact instrument selector & desktop reader nav */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {LOCAL_PAIRS.map((pair) => {
+            const q = data?.quotes[pair];
+            const active = pair === symbol;
+            return (
+              <button
+                key={pair}
+                type="button"
+                onClick={() => selectPair(pair)}
+                aria-pressed={active}
+                className={`flex items-center gap-2 px-3 min-h-[34px] rounded-[5px] border whitespace-nowrap transition cursor-pointer shrink-0 ${
+                  active
+                    ? 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
+                }`}
+              >
+                <span className="text-[12px] font-semibold">{pair}</span>
+                {q && <span className="font-mono-num text-[11px]">{fmtPrice(q.bid, q.digits)}</span>}
+              </button>
+            );
+          })}
         </div>
-        <div className="flex gap-1">
-          {(['Analysis', 'Backtest', 'Chart'] as const).map(tab => (
-            <button key={tab} type="button" aria-pressed={view === tab}
-              className={tab === view ? 'btn-primary' : 'btn-secondary'}
-              onClick={() => { setNotice(''); setView(tab); }}>
-              {tab}
+
+        <div className="hidden lg:flex items-center gap-1">
+          {READER_TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              aria-pressed={view === t.id}
+              className={view === t.id ? 'btn-primary min-h-[32px]' : 'btn-ghost min-h-[32px]'}
+              onClick={() => {
+                setNotice('');
+                setView(t.id);
+              }}
+            >
+              {t.label}
             </button>
           ))}
         </div>
       </div>
+
       {error && (
         <p role="alert" className="panel px-3.5 py-2.5 text-[12px] text-[var(--gold)] border-[var(--gold-border)] bg-[var(--gold-soft)]">
           {error}
         </p>
       )}
-      <MarketView
-        overview
-        data={data}
-        symbol={symbol}
-        timeframe={frame}
-        theme="dark"
-        onFrame={selectFrame}
-        onPair={selectPair}
-      />
-      {ready && view === 'Analysis' ? (
+
+      {view === 'Quotes' ? (
+        <MarketView
+          overview
+          data={data}
+          symbol={symbol}
+          timeframe={frame}
+          theme={theme}
+          onFrame={selectFrame}
+          onPair={(p) => {
+            selectPair(p);
+            setView('Decision');
+          }}
+        />
+      ) : ready && data && (view === 'Decision' || view === 'Analysis') ? (
         <ReaderAnalysis
           key={data.history.revision}
+          mode={view}
           data={data}
           session={reader}
+          theme={theme}
           selectFrame={selectFrame}
+          onOpenChart={() => setView('Analysis')}
+          onReconnect={onExit}
           sizing={sizing}
           setSizing={setSizing}
         />
-      ) : ready && view === 'Backtest' ? (
+      ) : ready && data && view === 'Backtest' ? (
         <>
-          {notice && <p role="alert" className="text-[12px] text-[var(--gold)]">{notice}</p>}
+          {notice && (
+            <p role="alert" className="text-[12px] text-[var(--gold)]">
+              {notice}
+            </p>
+          )}
           <BacktestView
             key={data.history.revision}
             defaultSymbol={symbol}
             defaultTimeframe={frame}
-            theme="dark"
-            onNotify={message => { if (!reader.signal?.aborted) setNotice(message); }}
+            theme={theme}
+            onNotify={(message) => {
+              if (!reader.signal?.aborted) setNotice(message);
+            }}
             reader={{
-              selectPair, selectFrame,
+              selectPair,
+              selectFrame,
               run: (rr, confidence) => {
                 setNotice('');
                 return readBacktest(reader, data, rr, confidence);
@@ -354,47 +566,136 @@ function ConnectedMarket({ session }: { session: Connection }) {
             }}
           />
         </>
+      ) : view === 'Decision' ? (
+        <DecisionView
+          symbol={symbol}
+          timeframe={frame}
+          analysis={null}
+          analysisError={
+            error ||
+            `Waiting for an open session, fresh quote, and at least ${minimum} verified closed bars.`
+          }
+          status={statusMeta}
+          mtf={null}
+          signals={[]}
+          loading={!data && !error}
+          theme={theme}
+          livePrice={quote?.bid ?? null}
+          spreadPips={undefined}
+          balance={sizing.balance}
+          riskPct={sizing.risk}
+          onChangeRisk={(balance, risk) => setSizing({ balance, risk })}
+          onSelectTimeframe={selectFrame}
+          onRefresh={() => {}}
+          onOpenCharts={() => setView('Analysis')}
+          onOpenConnections={onExit}
+          onNotify={() => {}}
+          fallbackChart={fallbackChart}
+          fallbackPrice={quote?.bid ?? null}
+          fallbackDigits={quote?.digits}
+        />
       ) : (
-        <>
-          {view !== 'Chart' && (
-            <p className="text-[12px] text-[var(--text-secondary)]">
-              {view} requires an open session, a fresh quote and at least {minimum} current, verified closed bars.
-            </p>
-          )}
-          <MarketView
-            overview={false}
-            data={data}
-            symbol={symbol}
-            timeframe={frame}
-            theme="dark"
-            onFrame={selectFrame}
-            onPair={selectPair}
-          />
-        </>
+        <MarketView
+          overview={false}
+          data={data}
+          symbol={symbol}
+          timeframe={frame}
+          theme={theme}
+          onFrame={selectFrame}
+          onPair={selectPair}
+        />
       )}
+
+      {/* Mobile bottom tab bar for #mt5 reader */}
+      <nav
+        aria-label="MT5 reader navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] pb-safe"
+      >
+        <div className="grid grid-cols-4">
+          {READER_TABS.map(({ id, label, icon: Icon }) => {
+            const active = view === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setNotice('');
+                  setView(id);
+                }}
+                aria-current={active ? 'page' : undefined}
+                className={`flex flex-col items-center justify-center gap-1 min-h-[56px] text-[10.5px] font-medium cursor-pointer ${
+                  active ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.1 : 1.7} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 }
 
 export default function MarketApp() {
   const [session, setSession] = useState<Connection | null | 'expired'>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
+    typeof localStorage !== 'undefined' && localStorage.getItem('vektorfx-theme') === 'light'
+      ? 'light'
+      : 'dark'
+  );
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'light') {
+      root.classList.add('light');
+      root.classList.remove('dark');
+    } else {
+      root.classList.add('dark');
+      root.classList.remove('light');
+    }
+    if (typeof localStorage !== 'undefined') localStorage.setItem('vektorfx-theme', theme);
+  }, [theme]);
+
   const active = session === 'expired' ? null : session;
+
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="max-w-[1500px] mx-auto px-3 sm:px-4 h-12 flex items-center justify-between gap-3">
-          <h1 className="text-[13px] font-semibold tracking-tight">VektorFX · MT5 Reader</h1>
-          <a href="#" className="btn-ghost text-[12px]">
-            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-            Workspace
-          </a>
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-12 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h1 className="text-[13.5px] font-semibold tracking-tight truncate">VektorFX · MT5</h1>
+            <StatusBadge
+              label={active ? 'Connected' : session === 'expired' ? 'Expired' : 'Disconnected'}
+              tone={active ? 'bull' : session === 'expired' ? 'warn' : 'neutral'}
+              dot
+            />
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              className="btn-ghost w-8 h-8 p-0"
+            >
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </button>
+            <a href="#" className="btn-ghost text-[12px]">
+              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Standard app</span>
+            </a>
+          </div>
         </div>
       </header>
-      <main className="mx-auto max-w-[1500px] p-3 sm:p-4 space-y-3">
-        <MarketConnect active={!!active} expired={session === 'expired'}
-          onConnect={next => setSession({ ...next, onRejected: () => setSession('expired') })}
-          onExit={() => setSession(null)} />
-        {active && <ConnectedMarket session={active} />}
+      <main className="mx-auto max-w-[1440px] px-3 sm:px-5 py-4 space-y-3">
+        <MarketConnect
+          active={!!active}
+          expired={session === 'expired'}
+          onConnect={(next) => setSession({ ...next, onRejected: () => setSession('expired') })}
+          onExit={() => setSession(null)}
+        />
+        {active && <ConnectedMarket session={active} theme={theme} onExit={() => setSession(null)} />}
       </main>
     </div>
   );

@@ -12,8 +12,8 @@
 
   /* Crisp neutral typography */
   --text-primary: #eceef1;
-  --text-secondary: #a4abb6;
-  --text-muted: #828a97;
+  --text-secondary: #a8afb9;
+  --text-muted: #8a929e;
 
   /* Primary monochrome action */
   --accent: #eceef1;
@@ -54,8 +54,8 @@ html.light {
   --border-strong: #c4cbd4;
 
   --text-primary: #111318;
-  --text-secondary: #48505e;
-  --text-muted: #606875;
+  --text-secondary: #434b58;
+  --text-muted: #5a6270;
 
   --accent: #14161a;
   --accent-fg: #ffffff;

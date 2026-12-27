@@ -105,9 +105,13 @@ export function BridgeView({
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">Connections</h1>
-          <p className="text-[11.5px] text-[var(--text-muted)]">
-            Read-only market feeds, session tokens, MT5 bridge telemetry, and price alerts
+          <h1 className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">Connections</h1>
+          <p className="text-[12px] text-[var(--text-muted)]">
+            {status?.connected
+              ? 'Your MetaTrader 5 bridge is connected in read-only mode.'
+              : getBackendUrl()
+              ? 'Backend configured — waiting for live MT5 quotes.'
+              : 'Currently showing demo data. Connect MT5 below for live prices.'}
           </p>
         </div>
         <StatusBadge
