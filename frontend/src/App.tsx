@@ -20,8 +20,10 @@ import type {
   Timeframe,
 } from './types';
 import { api, fmtPrice, getReadToken, getWsUrl, hasLiveBackend } from './api';
-import { localEngine } from './localEngine';
+import { LOCAL_PAIRS, localEngine } from './localEngine';
 import { hasCurrentPlan, deriveMarketStatus } from './plainLanguage';
+import { useViewFocus } from './focus';
+import { PairSelector } from './components/Selectors';
 import { DecisionView } from './components/DecisionView';
 import { AnalyzeView } from './components/AnalyzeView';
 import { AlertModal } from './components/AlertModal';
@@ -43,22 +45,13 @@ type ChartSubTab = 'CHART' | 'MARKETS';
 const NAV_ITEMS: Array<{
   id: ViewTab;
   label: string;
-  shortLabel: string;
   icon: typeof Compass;
   keyHint: string;
 }> = [
-  { id: 'DECISION', label: 'Decision', shortLabel: 'Decision', icon: Compass, keyHint: '1' },
-  { id: 'CHARTS', label: 'Charts', shortLabel: 'Charts', icon: CandlestickChart, keyHint: '2' },
-  { id: 'BACKTEST', label: 'Backtest', shortLabel: 'Backtest', icon: FlaskConical, keyHint: '3' },
-  { id: 'BRIDGE', label: 'Connections', shortLabel: 'Settings', icon: Cable, keyHint: '4' },
-];
-
-const PAIR_LIST: Array<{ symbol: PairSymbol; digits: number }> = [
-  { symbol: 'AUDUSD', digits: 5 },
-  { symbol: 'EURUSD', digits: 5 },
-  { symbol: 'GBPUSD', digits: 5 },
-  { symbol: 'NZDUSD', digits: 5 },
-  { symbol: 'XAUUSD', digits: 2 },
+  { id: 'DECISION', label: 'Decision', icon: Compass, keyHint: '1' },
+  { id: 'CHARTS', label: 'Charts', icon: CandlestickChart, keyHint: '2' },
+  { id: 'BACKTEST', label: 'Backtest', icon: FlaskConical, keyHint: '3' },
+  { id: 'BRIDGE', label: 'Connections', icon: Cable, keyHint: '4' },
 ];
 
 export function App() {
@@ -86,9 +79,10 @@ export function App() {
   const [mt5Status, setMt5Status] = useState<MT5Status | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
-  const [loadingAnalyze, setLoadingAnalyze] = useState(false);
+  const [loadingAnalyze, setLoadingAnalyze] = useState(true);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [showAlertModal, setShowAlertModal] = useState(false);
+  const [localSizing, setLocalSizing] = useState<{ balance: number; risk: number } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
 
@@ -98,12 +92,7 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  useEffect(() => window.scrollTo(0, 0), [view, chartSub]);
-  const hasQuote = !!quotes[symbol];
-  const activePair = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    activePair.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [symbol, hasQuote]);
+  useViewFocus(view + chartSub);
 
   // Theme sync
   useEffect(() => {
@@ -124,17 +113,18 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (document.querySelector('[aria-modal="true"]')) return;
+      if (document.querySelector('dialog[open]')) return;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === '1') setView('DECISION');
-      else if (e.key === '2') setView('CHARTS');
-      else if (e.key === '3') setView('BACKTEST');
-      else if (e.key === '4') setView('BRIDGE');
-      else if (e.key === '[' || e.key === ']') {
+      if (['1', '2', '3', '4'].includes(e.key)) {
+        const item = NAV_ITEMS[Number(e.key) - 1];
+        setView(item.id);
+        const buttons = document.querySelectorAll<HTMLButtonElement>(`nav [aria-keyshortcuts="${e.key}"]`);
+        Array.from(buttons).find(button => button.offsetWidth)?.focus({ preventScroll: true });
+      } else if (e.key === '[' || e.key === ']') {
         setSymbol((cur) => {
-          const idx = PAIR_LIST.findIndex((p) => p.symbol === cur);
-          const next = (idx + (e.key === ']' ? 1 : -1) + PAIR_LIST.length) % PAIR_LIST.length;
-          return PAIR_LIST[next].symbol;
+          const idx = LOCAL_PAIRS.indexOf(cur);
+          const next = (idx + (e.key === ']' ? 1 : -1) + LOCAL_PAIRS.length) % LOCAL_PAIRS.length;
+          return LOCAL_PAIRS[next];
         });
       }
     };
@@ -172,7 +162,7 @@ export function App() {
       setLoadingAnalyze(true);
       setMtf(null);
       api.getMTF(sym).then(m => {
-        if (id === requestId.current) setMtf(m);
+        if (id === requestId.current && m.symbol === sym) setMtf(m);
       }).catch(() => {});
     }
     try {
@@ -180,6 +170,7 @@ export function App() {
       if (id !== requestId.current) return;
       if (a.symbol !== sym || a.timeframe !== tf) throw new Error('Analysis does not match the selection.');
       setNow(Date.now());
+      if (!a.bars?.length) throw new Error('No candles available. Try a different timeframe or refresh.');
       setAnalysis(a);
       setAnalysisError(null);
       setSource(a.source);
@@ -187,22 +178,22 @@ export function App() {
       if (id !== requestId.current) return;
       const msg = (e as Error).message || 'Market data unavailable.';
       setAnalysis(null);
+      setShowAlertModal(false);
       setMtf(null);
       setAnalysisError(msg);
-      if (!background) notify(msg);
     } finally {
       if (id === requestId.current) setLoadingAnalyze(false);
     }
-  }, [notify]);
+  }, []);
 
   const loadOverview = useCallback(async (tf: Timeframe) => {
     const id = ++overviewId.current;
-    setOverview(null);
     setLoadingOverview(true);
     setOverviewError(null);
     try {
       const ov = await api.getOverview(tf);
       if (id !== overviewId.current) return;
+      if (ov.timeframe !== tf) throw new Error('Markets do not match the selected timeframe.');
       setOverview(ov);
     } catch (e) {
       if (id !== overviewId.current) return;
@@ -333,7 +324,10 @@ export function App() {
     };
   }, [notify]);
 
-  const handleSaveSignal = async () => {
+  const journalAction = (action: () => Promise<void>) =>
+    action().catch(() => notify('Could not update saved setups. Check your connection and admin access.'));
+
+  const handleSaveSignal = () => journalAction(async () => {
     if (!analysis || !analysis.trade_plan) {
       notify('No setup to save right now.');
       return;
@@ -356,20 +350,20 @@ export function App() {
     const res = await api.getSignals();
     setSignals(res.signals);
     notify(`Saved ${analysis.symbol} ${analysis.prediction.bias}.`);
-  };
+  });
 
-  const handleUpdateSignal = async (id: number, status: string, pnl_r?: number) => {
+  const handleUpdateSignal = (id: number, status: string, pnl_r?: number) => journalAction(async () => {
     await api.updateSignal(id, status, pnl_r);
     const res = await api.getSignals();
     setSignals(res.signals);
     notify(`Updated to ${status}.`);
-  };
+  });
 
-  const handleDeleteSignal = async (id: number) => {
+  const handleDeleteSignal = (id: number) => journalAction(async () => {
     await api.deleteSignal(id);
     const res = await api.getSignals();
     setSignals(res.signals);
-  };
+  });
 
   const handleCreateAlert = async (payload: {
     symbol: PairSymbol;
@@ -384,9 +378,13 @@ export function App() {
   };
 
   const handleDeleteAlert = async (id: number) => {
-    await api.deleteAlert(id);
-    const res = await api.getAlerts();
-    setAlerts(res.alerts);
+    try {
+      await api.deleteAlert(id);
+      const res = await api.getAlerts();
+      setAlerts(res.alerts);
+    } catch {
+      notify('Could not remove alert. Check your connection and admin access.');
+    }
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
@@ -400,8 +398,9 @@ export function App() {
   };
 
   const handleChangeRisk = (bal: number, risk: number) => {
-    setSettings((prev) => (prev ? { ...prev, account_balance: bal, risk_pct: risk } : prev));
-    api.updateSettings({ account_balance: bal, risk_pct: risk }).catch(() => {});
+    setLocalSizing({ balance: bal, risk });
+    api.updateSettings({ account_balance: bal, risk_pct: risk }).catch(() =>
+      notify('Risk changes apply locally. Check admin access to save them.'));
   };
 
   const selected = useMemo(() => response?.symbol === symbol && response.timeframe === timeframe &&
@@ -435,12 +434,14 @@ export function App() {
   const showPlan = hasCurrentPlan(selected, marketStatus, liveActiveQuote?.mid);
   const withoutPlan = useMemo(() => response ? { ...response, trade_plan: null } : null, [response]);
   const analysis = selected?.trade_plan && !showPlan ? withoutPlan : selected;
+  const selectionError = analysisError || (response && !selected && !loadingAnalyze
+    ? 'The feed or selection changed. Refresh to load matching data.' : null);
 
   return (
-    <div className="min-h-screen w-full overflow-x-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="min-h-screen w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-12 lg:h-[50px] flex items-center justify-between gap-3">
+      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 min-h-12 lg:min-h-[50px] flex items-center justify-between gap-3">
           <div className="flex items-center gap-6 min-w-0">
             <button
               type="button"
@@ -466,6 +467,7 @@ export function App() {
                     type="button"
                     onClick={() => setView(id)}
                     aria-current={active ? 'page' : undefined}
+                    aria-keyshortcuts={keyHint}
                     title={`${label} (key ${keyHint})`}
                     className={`relative h-full px-3 flex items-center text-[12.5px] font-medium transition cursor-pointer ${
                       active
@@ -483,12 +485,15 @@ export function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-0.5 sm:gap-2 shrink-0">
+            <a href="#mt5" className="btn-ghost" aria-label="MT5 Reader">
+              MT5<span className="hidden sm:inline">Reader</span> ↗
+            </a>
             {view !== 'DECISION' && (
               <button
                 type="button"
                 onClick={() => setView('BRIDGE')}
-                aria-label={`Market status: ${marketStatus.label}`}
+                aria-label={`Market status: ${marketStatus.label}. Open Connections`}
                 title="Open Connections"
                 className="cursor-pointer rounded-[4px]"
               >
@@ -497,7 +502,6 @@ export function App() {
                     label={marketStatus.label}
                     tone={marketStatus.tone}
                     dot
-                    pulse={marketStatus.kind === 'live'}
                   />
                 </span>
                 <span className="inline-flex sm:hidden">
@@ -505,7 +509,6 @@ export function App() {
                     label={marketStatus.shortLabel}
                     tone={marketStatus.tone}
                     dot
-                    pulse={marketStatus.kind === 'live'}
                   />
                 </span>
               </button>
@@ -528,50 +531,23 @@ export function App() {
 
         {/* Clean 5-Instrument Selector Strip */}
         <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-          <div className="max-w-[1440px] mx-auto px-2.5 sm:px-5 flex items-center gap-1 overflow-x-auto no-scrollbar h-11 lg:h-10">
-            {PAIR_LIST.map(({ symbol: sym, digits }) => {
-              const q = quotes[sym]?.source === source ? quotes[sym] : undefined;
-              const active = sym === symbol;
-              const up = (q?.change_pct ?? 0) >= 0;
-              return (
-                <button
-                  key={sym}
-                  ref={active ? activePair : null}
-                  type="button"
-                  onClick={() => {
-                    setSymbol(sym);
-                    if (view === 'CHARTS' && chartSub === 'MARKETS') setChartSub('CHART');
-                  }}
-                  aria-pressed={active}
-                  className={`flex items-center gap-2 px-3 min-h-[34px] rounded-[5px] border whitespace-nowrap transition cursor-pointer shrink-0 ${
-                    active
-                      ? 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <span className="text-[12px] font-semibold tracking-tight">{sym}</span>
-                  <span className="font-mono-num text-[11.5px]">
-                    {q ? fmtPrice(q.mid, q.digits ?? digits) : '—'}
-                  </span>
-                  {q && (
-                    <span
-                      className={`hidden sm:inline font-mono-num text-[10.5px] ${
-                        up ? 'text-[var(--bull)]' : 'text-[var(--bear)]'
-                      }`}
-                    >
-                      {up ? '+' : ''}
-                      {q.change_pct.toFixed(2)}%
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-            <a
-              href="#mt5"
-              className="ml-auto inline-flex items-center text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0 pl-4 transition"
-            >
-              MT5 Reader →
-            </a>
+          <div className="max-w-[1440px] mx-auto px-1 sm:px-5 py-1">
+            <PairSelector
+              symbol={symbol}
+              select={pair => {
+                setSymbol(pair);
+                if (view === 'CHARTS') setChartSub('CHART');
+              }}
+              quote={pair => {
+                const q = quotes[pair]?.source === source ? quotes[pair] : undefined;
+                return {
+                  price: fmtPrice(q?.mid, q?.digits ?? (pair === 'XAUUSD' ? 2 : 5)),
+                  change: q?.change_pct,
+                  warning: q?.market_closed ? 'Closed' : q?.is_stale ||
+                    (q?.source === 'MT5' && (!wsOnline || now >= ((q.updated_at ?? 0) + 30) * 1000)) ? 'Stale' : undefined,
+                };
+              }}
+            />
           </div>
         </div>
       </header>
@@ -583,17 +559,17 @@ export function App() {
             symbol={symbol}
             timeframe={timeframe}
             analysis={analysis}
-            analysisError={analysisError}
+            analysisError={selectionError}
             status={marketStatus}
             fallbackDigits={liveActiveQuote?.digits}
             mtf={selected ? mtf : null}
             signals={signals}
-            loading={loadingAnalyze}
+            loading={loadingAnalyze || (!analysis && !selectionError)}
             theme={theme}
             livePrice={liveActiveQuote?.mid}
             spreadPips={liveActiveQuote?.spread_pips ?? undefined}
-            balance={settings?.account_balance ?? 10000}
-            riskPct={settings?.risk_pct ?? 1.0}
+            balance={localSizing?.balance ?? settings?.account_balance ?? 10000}
+            riskPct={localSizing?.risk ?? settings?.risk_pct ?? 1.0}
             onChangeRisk={handleChangeRisk}
             onSelectTimeframe={setTimeframe}
             onRefresh={() => loadAnalyze(symbol, timeframe)}
@@ -605,7 +581,7 @@ export function App() {
             onSaveSignal={handleSaveSignal}
             onUpdateSignalStatus={handleUpdateSignal}
             onDeleteSignal={handleDeleteSignal}
-            onOpenAlert={() => setShowAlertModal(true)}
+            onOpenAlert={analysis ? () => setShowAlertModal(true) : undefined}
             onNotify={notify}
           />
         )}
@@ -641,30 +617,30 @@ export function App() {
               <AnalyzeView
                 symbol={symbol}
                 analysis={analysis}
-                analysisError={analysisError}
+                analysisError={selectionError}
                 mtf={selected ? mtf : null}
                 signals={signals}
                 timeframe={timeframe}
-                loading={loadingAnalyze}
+                loading={loadingAnalyze || (!analysis && !selectionError)}
                 theme={theme}
                 livePrice={liveActiveQuote?.mid}
                 spreadPips={liveActiveQuote?.spread_pips ?? undefined}
-                balance={settings?.account_balance ?? 10000}
-                riskPct={settings?.risk_pct ?? 1.0}
+                balance={localSizing?.balance ?? settings?.account_balance ?? 10000}
+                riskPct={localSizing?.risk ?? settings?.risk_pct ?? 1.0}
                 onChangeRisk={handleChangeRisk}
                 onSelectTimeframe={setTimeframe}
                 onRefresh={() => loadAnalyze(symbol, timeframe)}
                 onSaveSignal={handleSaveSignal}
                 onUpdateSignalStatus={handleUpdateSignal}
                 onDeleteSignal={handleDeleteSignal}
-                onOpenAlert={() => setShowAlertModal(true)}
+                onOpenAlert={analysis ? () => setShowAlertModal(true) : undefined}
                 onOpenConnections={() => setView('BRIDGE')}
                 onNotify={notify}
               />
             ) : (
-              <Suspense fallback={<div className="panel h-64 animate-pulse" aria-busy="true" />}>
+              <Suspense fallback={<div className="panel h-64 p-4 text-sm" role="status">Loading…</div>}>
                 <OverviewView
-                  overview={overview}
+                  overview={overview?.timeframe === timeframe ? overview : null}
                   error={overviewError}
                   liveQuotes={quotes}
                   timeframe={timeframe}
@@ -681,7 +657,7 @@ export function App() {
           </div>
         )}
 
-        <Suspense fallback={<div className="panel h-64 animate-pulse" aria-busy="true" />}>
+        <Suspense fallback={<div className="panel h-64 p-4 text-sm" role="status">Loading…</div>}>
           {view === 'BACKTEST' && (
             <BacktestView
               key={symbol + timeframe}
@@ -712,13 +688,14 @@ export function App() {
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] pb-safe"
       >
         <div className="grid grid-cols-4">
-          {NAV_ITEMS.map(({ id, shortLabel, label, icon: Icon }) => {
+          {NAV_ITEMS.map(({ id, label, keyHint, icon: Icon }) => {
             const active = view === id;
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => setView(id)}
+                aria-keyshortcuts={keyHint}
                 aria-label={label}
                 aria-current={active ? 'page' : undefined}
                 className={`flex flex-col items-center justify-center gap-1 min-h-[56px] text-[10.5px] font-medium transition cursor-pointer ${
@@ -726,7 +703,7 @@ export function App() {
                 }`}
               >
                 <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.1 : 1.7} aria-hidden="true" />
-                <span>{shortLabel}</span>
+                <span>{label}</span>
               </button>
             );
           })}
@@ -749,7 +726,7 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-18 lg:bottom-4 right-3 sm:right-5 z-50 max-w-[calc(100%-24px)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-md px-3.5 py-2 text-[12px] text-[var(--text-primary)] animate-fade-in"
+          className="toast pointer-events-none fixed bottom-18 lg:bottom-4 right-3 sm:right-5 z-50 max-w-[calc(100%-24px)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-md px-3.5 py-2 text-[12px] text-[var(--text-primary)] animate-fade-in"
           style={{ boxShadow: 'var(--shadow-overlay)' }}
         >
           {toast}

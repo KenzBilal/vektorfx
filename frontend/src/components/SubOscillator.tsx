@@ -25,6 +25,7 @@ export function SubOscillator({ bars, mode, theme }: SubOscillatorProps) {
 
     const borderColor = isDark ? '#242830' : '#dfe3e8';
     const chart = createChart(el, {
+      handleScroll: { vertTouchDrag: false },
       layout: {
         background: { type: ColorType.Solid, color: 'transparent' },
         textColor: isDark ? '#8e96a4' : '#555d6b',

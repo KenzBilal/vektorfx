@@ -51,14 +51,15 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
     if (!el) return;
 
     setHoverBar(null);
-    const bullColor = isDark ? '#2bb673' : '#157f52';
-    const bearColor = isDark ? '#e55365' : '#c43248';
+    const bullColor = isDark ? '#40c98a' : '#157f52';
+    const bearColor = isDark ? '#d03b51' : '#c43248';
     const gridColor = isDark ? 'rgba(255,255,255,0.045)' : 'rgba(17,19,24,0.055)';
     const borderColor = isDark ? '#242830' : '#dfe3e8';
     const textColor = isDark ? '#8e96a4' : '#555d6b';
     const labelBg = isDark ? '#22262d' : '#1e222a';
 
     const chart = createChart(el, {
+      handleScroll: { vertTouchDrag: false },
       layout: {
         background: { type: ColorType.Solid, color: 'transparent' },
         textColor,
@@ -98,7 +99,6 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
         rightOffset: overlays.forecast ? 8 : 4,
         minBarSpacing: 2,
       },
-      handleScroll: true,
       handleScale: true,
     });
 
@@ -283,7 +283,7 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
       });
       candleSeries.createPriceLine({
         price: tp.tp1,
-        color: isDark ? 'rgba(43,182,115,0.7)' : 'rgba(21,127,82,0.7)',
+        color: bullColor,
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,

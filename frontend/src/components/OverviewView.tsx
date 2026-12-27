@@ -1,6 +1,6 @@
 import { ArrowUpRight, RefreshCw } from 'lucide-react';
 import type { OverviewResponse, PairSymbol, Quote, Timeframe } from '../types';
-import { biasTone, fmtPrice } from '../api';
+import { biasTone, fmtPrice, fmtUtcTime } from '../api';
 import { Sparkline } from './Sparkline';
 import { SessionClock } from './SessionClock';
 import { StatusBadge } from './StatusBadge';
@@ -15,8 +15,7 @@ interface OverviewViewProps {
   onSelectSymbol: (s: PairSymbol) => void;
   onRefresh: () => void;
 }
-
-const TFS: Timeframe[] = ['M5', 'M15', 'H1', 'H4', 'D1'];
+import { Timeframes } from './Selectors';
 
 function corrBg(v: number): string {
   if (v >= 0.7) return 'rgba(43, 182, 115, 0.34)';
@@ -36,11 +35,11 @@ export function OverviewView({
   onSelectSymbol,
   onRefresh,
 }: OverviewViewProps) {
-  if (!overview && error) {
+  if (error || overview?.cards.length === 0) {
     return (
       <div className="panel p-6 space-y-3">
         <StatusBadge label="Overview unavailable" tone="bear" dot />
-        <p className="text-[12px] text-[var(--text-secondary)]">{error}</p>
+        <p className="text-[12px] text-[var(--text-secondary)]">{error || 'No instruments available. Refresh markets to try again.'}</p>
         <button type="button" onClick={onRefresh} className="btn-primary">
           <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
           Retry
@@ -50,10 +49,16 @@ export function OverviewView({
   }
 
   if (!overview) {
-    return <div className="panel h-72 animate-pulse" aria-busy="true" />;
+    return (
+      <section className="panel min-h-72 p-4 space-y-4">
+        <div className="max-w-60"><Timeframes value={timeframe} select={onSelectTimeframe} /></div>
+        <p className="text-sm" role="status">Loading markets…</p>
+      </section>
+    );
   }
 
   const usd = overview.usd_strength;
+  const demo = overview.is_synthetic || overview.source === 'DEMO';
 
   return (
     <div className="space-y-3">
@@ -62,27 +67,12 @@ export function OverviewView({
         <div>
           <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">Markets</h1>
           <p className="text-[11.5px] text-[var(--text-muted)]">
-            {overview.is_synthetic ? 'Synthetic demo snapshot' : `Source: ${overview.source}`} · {timeframe}
+            {demo ? 'Synthetic demo snapshot' : `${overview.source} snapshot`} · {timeframe}
+            {overview.updated_at ? ` · ${fmtUtcTime(overview.updated_at)}` : ''}
           </p>
         </div>
-        <div className="flex items-center gap-1.5">
-          <div className="flex items-center gap-0.5 p-0.5 rounded-[5px] bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-            {TFS.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => onSelectTimeframe(tf)}
-                aria-pressed={timeframe === tf}
-                className={`px-2 py-1 rounded-[3px] text-[11px] font-medium transition cursor-pointer ${
-                  timeframe === tf
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'
-                }`}
-              >
-                {tf}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-center gap-1.5 w-full max-w-[300px]">
+          <div className="flex-1 min-w-0"><Timeframes value={timeframe} select={onSelectTimeframe} /></div>
           <button
             type="button"
             onClick={onRefresh}
@@ -136,24 +126,23 @@ export function OverviewView({
                     <div className="text-[10.5px] text-[var(--text-muted)]">{card.category}</div>
                   </td>
                   <td className="py-3 px-3 text-right font-mono-num font-medium">
-                    {fmtPrice(q.mid, q.digits ?? card.digits)}
+                    {fmtPrice(card.unavailable ? null : q.mid, q.digits ?? card.digits)}
                   </td>
                   <td
                     className={`py-3 px-3 text-right font-mono-num ${
                       upDay ? 'text-[var(--bull)]' : 'text-[var(--bear)]'
                     }`}
                   >
-                    {upDay ? '+' : ''}
-                    {q.change_pct.toFixed(2)}%
+                    {card.unavailable ? '—' : `${upDay ? '+' : ''}${q.change_pct.toFixed(2)}%`}
                   </td>
                   <td className="py-3 px-3 text-right font-mono-num text-[var(--text-secondary)]">
-                    {q.spread_pips !== null && q.spread_pips !== undefined ? `${q.spread_pips.toFixed(1)}p` : '—'}
+                    {!card.unavailable && q.spread_pips != null ? `${q.spread_pips.toFixed(1)}p` : '—'}
                   </td>
                   <td className="py-3 px-3 capitalize text-[var(--text-secondary)]">
                     {card.unavailable ? '—' : card.structure_trend.toLowerCase()}
                   </td>
                   <td className="py-3 px-3">
-                    {card.unavailable ? (
+                    {card.unavailable || q.market_closed || q.is_stale || card.freshness?.market_closed || card.freshness?.is_stale ? (
                       <span className="text-[var(--text-muted)]">—</span>
                     ) : (
                       <span className={`font-medium ${tone.text}`}>{card.bias}</span>
@@ -175,12 +164,12 @@ export function OverviewView({
                       <StatusBadge label="Unavailable" tone="bear" />
                     ) : card.source === 'DEMO' ? (
                       <StatusBadge label="Demo" tone="warn" />
-                    ) : q.is_stale || card.freshness?.is_stale ? (
-                      <StatusBadge label="Stale" tone="bear" />
                     ) : q.market_closed || card.freshness?.market_closed ? (
                       <StatusBadge label="Closed" tone="neutral" />
+                    ) : q.is_stale || card.freshness?.is_stale ? (
+                      <StatusBadge label="Stale" tone="bear" />
                     ) : (
-                      <StatusBadge label={overview.is_synthetic ? 'Demo' : card.source} tone={overview.is_synthetic ? 'warn' : 'neutral'} />
+                      <StatusBadge label={demo ? 'Demo' : card.source} tone={demo ? 'warn' : 'neutral'} />
                     )}
                   </td>
                 </tr>
@@ -204,7 +193,7 @@ export function OverviewView({
               className="w-full p-3.5 text-left flex items-center justify-between gap-3 hover:bg-[var(--bg-hover)] active:bg-[var(--bg-elevated)] transition cursor-pointer"
             >
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[13px] font-semibold text-[var(--text-primary)]">{card.symbol}</span>
                   {card.unavailable ? (
                     <StatusBadge label="Unavailable" tone="bear" />
@@ -222,11 +211,10 @@ export function OverviewView({
               </div>
               <div className="text-right shrink-0 font-mono-num">
                 <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  {fmtPrice(q.mid, q.digits ?? card.digits)}
+                  {fmtPrice(card.unavailable ? null : q.mid, q.digits ?? card.digits)}
                 </div>
                 <div className={`text-[11px] ${upDay ? 'text-[var(--bull)]' : 'text-[var(--bear)]'}`}>
-                  {upDay ? '+' : ''}
-                  {q.change_pct.toFixed(2)}%
+                  {card.unavailable ? '—' : `${upDay ? '+' : ''}${q.change_pct.toFixed(2)}%`}
                 </div>
               </div>
             </button>

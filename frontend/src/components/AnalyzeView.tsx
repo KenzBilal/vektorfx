@@ -22,8 +22,7 @@ import { ProChart, type ChartOverlays } from './ProChart';
 import { SubOscillator } from './SubOscillator';
 import { Sheet } from './Sheet';
 import { StatusBadge } from './StatusBadge';
-
-const TFS: Timeframe[] = ['M5', 'M15', 'H1', 'H4', 'D1'];
+import { Timeframes } from './Selectors';
 
 const OVERLAY_ITEMS: Array<{ key: keyof ChartOverlays; label: string; desc: string }> = [
   { key: 'emas', label: 'EMAs', desc: '20 / 50 / 200 exponential moving averages' },
@@ -154,7 +153,8 @@ export function AnalyzeView({
   // Explicit error / unavailable state (never shows fake placeholder charts)
   if (!analysis && analysisError) {
     return (
-      <div className="panel p-6 sm:p-8 flex flex-col items-start gap-3">
+      <div role="alert" className="panel p-6 sm:p-8 flex flex-col items-start gap-3">
+        <div className="max-w-60"><Timeframes value={timeframe} select={onSelectTimeframe} /></div>
         <StatusBadge label="Data unavailable" tone="bear" dot />
         <h1 className="text-[15px] font-semibold text-[var(--text-primary)]">
           Unable to load {symbol} ({timeframe})
@@ -168,7 +168,7 @@ export function AnalyzeView({
             Retry
           </button>
           <button type="button" onClick={onOpenConnections} className="btn-secondary">
-            Check connections
+            {onSaveSignal ? 'Check connections' : 'Disconnect reader'}
           </button>
         </div>
       </div>
@@ -178,8 +178,10 @@ export function AnalyzeView({
   if (!analysis) {
     return (
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_344px] gap-3">
-        <div className="panel h-[460px] animate-pulse" aria-busy="true" />
-        <div className="panel h-[460px] animate-pulse" aria-busy="true" />
+        <section className="panel min-h-[460px] p-3 space-y-3">
+          <div className="max-w-60"><Timeframes value={timeframe} select={onSelectTimeframe} /></div>
+          <p className="text-sm" role="status">Loading {symbol} · {timeframe}…</p>
+        </section>
       </div>
     );
   }
@@ -188,7 +190,10 @@ export function AnalyzeView({
   const d = analysis.digits;
   const displayPrice = livePrice ?? analysis.price;
   const modelReady = analysis.prediction.model.ready && analysis.prediction.probabilities !== null;
-  const activeOverlayCount = OVERLAY_ITEMS.filter(({ key }) => overlays[key] && (key !== 'forecast' || modelReady)).length;
+  const availableLayers = OVERLAY_ITEMS.filter(({ key }) =>
+    key !== 'forecast' || modelReady);
+  const unavailable = (key: keyof ChartOverlays) => key === 'signal' && !analysis.trade_plan;
+  const activeOverlayCount = availableLayers.filter(({ key }) => overlays[key] && !unavailable(key)).length;
   const scoreValue = analysis.prediction.confluence_score ?? analysis.prediction.confidence;
 
   return (
@@ -198,8 +203,8 @@ export function AnalyzeView({
         <section className="panel overflow-hidden flex flex-col">
           {/* Chart Control Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex items-baseline gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <div className="flex flex-wrap items-baseline gap-2 min-w-0">
                 <h1 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
                   {analysis.symbol}
                 </h1>
@@ -213,36 +218,24 @@ export function AnalyzeView({
                 )}
               </div>
 
-              <div className="hidden md:flex items-center gap-0.5 p-0.5 rounded-[5px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
-                {TFS.map((tf) => (
-                  <button
-                    key={tf}
-                    type="button"
-                    onClick={() => onSelectTimeframe(tf)}
-                    aria-pressed={timeframe === tf}
-                    className={`px-2 py-1 rounded-[3px] text-[11px] font-medium transition cursor-pointer ${
-                      timeframe === tf
-                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'
-                    }`}
-                  >
-                    {tf}
-                  </button>
-                ))}
+              <div className="hidden md:block w-60 max-w-full">
+                <Timeframes value={timeframe} select={onSelectTimeframe} />
               </div>
             </div>
 
             <div className="flex items-center gap-1.5">
               {/* Desktop concise overlay toggles */}
-              <div className="hidden xl:flex items-center gap-1">
-                {OVERLAY_ITEMS.filter((it) => it.key !== 'forecast' || modelReady).map(({ key, label }) => (
+              <div className="hidden xl:flex flex-wrap items-center gap-1">
+                {availableLayers.map(({ key, label }) => (
                   <button
                     key={key}
                     type="button"
                     onClick={() => toggleOverlay(key)}
-                    aria-pressed={overlays[key]}
-                    className={`px-2 min-h-[28px] rounded-[4px] text-[11px] font-medium border transition cursor-pointer ${
-                      overlays[key]
+                    disabled={unavailable(key)}
+                    title={unavailable(key) ? 'No current setup' : undefined}
+                    aria-pressed={overlays[key] && !unavailable(key)}
+                    className={`disabled:cursor-default disabled:line-through px-2 min-h-[28px] rounded-[4px] text-[11px] font-medium border transition cursor-pointer ${
+                      overlays[key] && !unavailable(key)
                         ? 'bg-[var(--bg-elevated)] border-[var(--border-strong)] text-[var(--text-primary)]'
                         : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                     }`}
@@ -277,6 +270,7 @@ export function AnalyzeView({
               <button
                 type="button"
                 onClick={onRefresh}
+                aria-busy={loading}
                 aria-label="Refresh analysis"
                 title="Refresh analysis"
                 className="btn-secondary min-h-[32px] w-8 p-0"
@@ -287,22 +281,8 @@ export function AnalyzeView({
           </div>
 
           {/* Mobile timeframe row */}
-          <div className="md:hidden flex items-center gap-1 px-2.5 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] overflow-x-auto no-scrollbar">
-            {TFS.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => onSelectTimeframe(tf)}
-                aria-pressed={timeframe === tf}
-                className={`flex-1 min-w-[46px] min-h-[32px] rounded-[4px] text-[11px] font-medium border transition cursor-pointer ${
-                  timeframe === tf
-                    ? 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
-                    : 'border-transparent text-[var(--text-muted)]'
-                }`}
-              >
-                {tf}
-              </button>
-            ))}
+          <div className="md:hidden px-2 py-1.5 border-b border-[var(--border-subtle)]">
+            <Timeframes value={timeframe} select={onSelectTimeframe} />
           </div>
 
           {/* Honest data notice strip (proxy / synthetic / stale / market closed) */}
@@ -326,9 +306,9 @@ export function AnalyzeView({
           {/* Compact Telemetry Footer */}
           <div hidden={updating} className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-mono-num text-[var(--text-muted)]">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-              <span>ATR {analysis.indicators.atr_pips}p</span>
+              <span>ATR {analysis.indicators.atr_pips != null ? `${analysis.indicators.atr_pips}p` : '—'}</span>
               <span>RSI {analysis.indicators.rsi.toFixed(1)}</span>
-              <span>ADX {analysis.indicators.adx.toFixed(1)}</span>
+              <span>ADX {analysis.indicators.adx?.toFixed(1) ?? '—'}</span>
               <span>
                 Structure{' '}
                 <strong
@@ -353,7 +333,18 @@ export function AnalyzeView({
         {/* Collapsible Secondary Research Dock */}
         <section hidden={updating} className="panel overflow-hidden">
           <div className="flex items-center justify-between gap-2 px-2 sm:px-3 border-b border-[var(--border-subtle)]">
-            <div role="tablist" aria-label="Analysis panels" className="flex items-center gap-0.5 overflow-x-auto no-scrollbar">
+            <div role="tablist" aria-label="Analysis panels"
+              onKeyDown={event => {
+                const tabs = Array.from(event.currentTarget.querySelectorAll('button'));
+                const index = tabs.indexOf(event.target as HTMLButtonElement);
+                const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+                if (next === undefined) return;
+                event.preventDefault();
+                const tab = tabs[(next + tabs.length) % tabs.length];
+                tab.focus();
+                tab.click();
+              }}
+              className="flex items-center gap-0.5 overflow-x-auto no-scrollbar">
               {(
                 [
                   { id: 'MTF', label: 'Multi-TF' },
@@ -370,12 +361,15 @@ export function AnalyzeView({
                     key={t.id}
                     type="button"
                     role="tab"
+                    id={`dock-${t.id}`}
+                    aria-controls="research-panel"
+                    tabIndex={dockTab === t.id ? 0 : -1}
                     aria-selected={active}
                     onClick={() => {
                       setDockTab(t.id);
                       setDockOpen(true);
                     }}
-                    className={`relative px-2.5 min-h-[38px] text-[12px] font-medium whitespace-nowrap transition cursor-pointer ${
+                    className={`relative shrink-0 px-2.5 min-h-[38px] text-[12px] font-medium whitespace-nowrap transition cursor-pointer ${
                       active
                         ? 'text-[var(--text-primary)]'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -401,7 +395,7 @@ export function AnalyzeView({
           </div>
 
           {dockOpen && (
-            <div className="p-3 sm:p-4">
+            <div id="research-panel" role="tabpanel" tabIndex={0} aria-labelledby={`dock-${dockTab}`} className="p-3 sm:p-4">
               {dockTab === 'RSI' && <SubOscillator bars={analysis.bars} mode="RSI" theme={theme} />}
               {dockTab === 'MACD' && <SubOscillator bars={analysis.bars} mode="MACD" theme={theme} />}
 
@@ -425,6 +419,7 @@ export function AnalyzeView({
                     )}
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {!mtf?.rows.length && <p className="col-span-full text-xs">Timeframe comparison unavailable.</p>}
                     {(mtf?.rows ?? []).map((r) => {
                       const rt = biasTone(r.bias);
                       return (
@@ -518,7 +513,7 @@ export function AnalyzeView({
                       Daily pivots & patterns
                     </div>
                     {Object.keys(analysis.smc.pivots).length > 0 ? (
-                      <div className="grid grid-cols-3 gap-1 font-mono-num text-[10.5px] mb-2">
+                      <div className="grid grid-cols-[repeat(auto-fit,minmax(5rem,1fr))] gap-1 font-mono-num text-[10.5px] mb-2">
                         {Object.entries(analysis.smc.pivots).map(([k, v]) => (
                           <div
                             key={k}
@@ -561,7 +556,7 @@ export function AnalyzeView({
                     <>
                       {/* Mobile card list */}
                       <div className="sm:hidden space-y-2">
-                        {signals.slice(0, 12).map((s) => {
+                        {signals.map((s) => {
                           const sd = savedDigits(s.symbol, s.entry, s.sl, s.tp2);
                           return (
                             <div
@@ -643,7 +638,7 @@ export function AnalyzeView({
                             </tr>
                           </thead>
                           <tbody>
-                            {signals.slice(0, 12).map((s) => {
+                            {signals.map((s) => {
                               const sd = savedDigits(s.symbol, s.entry, s.sl, s.tp2);
                               return (
                                 <tr key={s.id} className="border-b border-[var(--border-subtle)] last:border-0 hover:bg-[var(--bg-hover)]">
@@ -718,18 +713,21 @@ export function AnalyzeView({
           </div>
 
           <div className="flex items-baseline justify-between gap-3">
-            <span className={`text-[18px] font-semibold tracking-tight ${tone.text}`}>
-              {analysis.prediction.bias}
+            <span className={`text-[18px] font-semibold tracking-tight ${analysis.trade_plan ? tone.text : ''}`}>
+              {analysis.trade_plan ? analysis.prediction.bias : 'NO TRADE'}
             </span>
             <span className="font-mono-num text-[12px] text-[var(--text-secondary)]">
               Direction {scoreValue.toFixed(0)}/100
             </span>
           </div>
 
+          {!analysis.trade_plan && (
+            <p className="text-xs text-[var(--text-secondary)]">Indicator bias at last bar · {analysis.prediction.bias}</p>
+          )}
           {/* Simple flat confluence bar */}
           <div className="h-1.5 w-full rounded-[2px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] overflow-hidden">
             <div
-              className="h-full transition-all duration-300"
+              className="h-full"
               style={{ width: `${Math.max(0, Math.min(100, scoreValue))}%`, backgroundColor: tone.color }}
             />
           </div>
@@ -740,7 +738,7 @@ export function AnalyzeView({
               <div className="flex items-center justify-between text-[11px]">
                 <span className="text-[var(--text-secondary)] font-medium">{analysis.prediction.model.calibrated ? 'Calibrated estimates' : 'Uncalibrated scores'}</span>
                 <span className="font-mono-num text-[var(--text-muted)]">
-                  OOS {analysis.prediction.model.oos_accuracy?.toFixed(1)}%
+                  {analysis.prediction.model.oos_accuracy != null && `OOS ${analysis.prediction.model.oos_accuracy.toFixed(1)}%`}
                   {analysis.prediction.model.baseline_accuracy !== undefined &&
                   analysis.prediction.model.baseline_accuracy !== null
                     ? ` (base ${analysis.prediction.model.baseline_accuracy.toFixed(1)}%)`
@@ -827,10 +825,10 @@ export function AnalyzeView({
                   ['EMA 50', fmtPrice(analysis.indicators.ema50, d)],
                   ['EMA 200', fmtPrice(analysis.indicators.ema200, d)],
                   ['RSI 14', analysis.indicators.rsi.toFixed(2)],
-                  ['Stoch RSI', analysis.indicators.stoch_rsi_k.toFixed(1)],
-                  ['ADX 14', analysis.indicators.adx.toFixed(1)],
-                  ['BB %B', `${analysis.indicators.bb_pct.toFixed(0)}%`],
-                  ['ATR pips', analysis.indicators.atr_pips.toFixed(1)],
+                  ['Stoch RSI', analysis.indicators.stoch_rsi_k?.toFixed(1) ?? '—'],
+                  ['ADX 14', analysis.indicators.adx?.toFixed(1) ?? '—'],
+                  ['BB %B', `${analysis.indicators.bb_pct?.toFixed(0) ?? '—'}%`],
+                  ['ATR pips', analysis.indicators.atr_pips?.toFixed(1) ?? '—'],
                 ].map(([k, v]) => (
                   <div key={k} className="flex justify-between">
                     <span className="text-[var(--text-muted)] font-sans">{k}</span>
@@ -945,7 +943,7 @@ export function AnalyzeView({
                 )}
               </div>
 
-              <div className="grid grid-cols-3 gap-1.5 pt-1">
+              <div className="grid grid-flow-col auto-cols-fr gap-1.5 pt-1">
                 {onSaveSignal && (
                   <button
                     type="button"
@@ -997,19 +995,20 @@ export function AnalyzeView({
         onClose={() => setShowOverlaySheet(false)}
       >
         <div className="space-y-1.5">
-          {OVERLAY_ITEMS.filter((it) => it.key !== 'forecast' || modelReady).map(({ key, label, desc }) => {
-            const on = overlays[key];
+          {availableLayers.map(({ key, label, desc }) => {
+            const on = overlays[key] && !unavailable(key);
             return (
               <button
                 key={key}
                 type="button"
                 onClick={() => toggleOverlay(key)}
+                disabled={unavailable(key)}
                 aria-pressed={on}
                 className="w-full min-h-[48px] flex items-center justify-between gap-3 px-3 py-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-left cursor-pointer"
               >
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-medium text-[var(--text-primary)]">{label}</div>
-                  <div className="text-[11px] text-[var(--text-muted)] truncate">{desc}</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">{unavailable(key) ? 'No current setup' : desc}</div>
                 </div>
                 <span
                   className={`shrink-0 px-2 py-0.5 rounded-[4px] text-[10.5px] font-medium border ${

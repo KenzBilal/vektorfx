@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Copy,
   Check,
-  HelpCircle,
   Layers,
   ListChecks,
   RefreshCw,
@@ -33,8 +32,8 @@ import {
 import { ProChart, type ChartOverlays } from './ProChart';
 import { Sheet } from './Sheet';
 import { StatusBadge } from './StatusBadge';
-
-const TFS: Timeframe[] = ['M5', 'M15', 'H1', 'H4', 'D1'];
+import { focusTimeframe } from '../focus';
+import { Timeframes } from './Selectors';
 
 const PREVIEW_OVERLAYS: ChartOverlays = {
   emas: true,
@@ -111,6 +110,7 @@ export function DecisionView({
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
 
+  const pending = loading && !analysis && !analysisError;
   const meta = INSTRUMENT_META[symbol];
   const verdict = getDecisionVerdict(analysis, status);
   const verdictLabel = getVerdictLabel(verdict);
@@ -186,13 +186,13 @@ export function DecisionView({
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(360px,460px)_minmax(0,1fr)] gap-4 items-start">
         {/* PRIMARY DECISION SURFACE — crisp single container, zero nested cards */}
         <section
-          className="panel p-5 sm:p-6 flex flex-col gap-5"
+          className="panel p-4 sm:p-6 flex flex-col gap-4 lg:self-stretch"
         >
           {/* Context header: instrument, timeframe, market status */}
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)] leading-tight">
+                <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)] leading-tight">
                   {meta.name}
                 </h1>
                 <span className="text-[12px] font-mono-num text-[var(--text-muted)]">
@@ -200,7 +200,7 @@ export function DecisionView({
                 </span>
               </div>
               <div className="mt-1 flex items-center gap-2.5 flex-wrap">
-                <span className="font-mono-num text-[14px] font-medium text-[var(--text-primary)]">
+                <span className="font-mono-num text-base font-medium text-[var(--text-primary)]">
                   {shownPrice !== null ? fmtPrice(shownPrice, d) : '—'}
                 </span>
                 {spreadPips !== undefined && spreadPips !== null && (
@@ -212,60 +212,37 @@ export function DecisionView({
             </div>
 
             <StatusBadge
-              label={status.label}
-              tone={status.tone}
+              label={pending && !shownPrice ? 'Checking feed' : status.label}
+              tone={pending && !shownPrice ? 'neutral' : status.tone}
               dot
-              pulse={status.kind === 'live'}
             />
           </div>
 
-          {/* Timeframe selector — clean segmented bar */}
-          <div
-            role="group"
-            aria-label="Chart timeframe"
-            className="grid grid-cols-5 gap-1 p-1 rounded-[6px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)]"
-          >
-            {TFS.map((tf) => {
-              const active = timeframe === tf;
-              return (
-                <button
-                  key={tf}
-                  type="button"
-                  onClick={() => onSelectTimeframe(tf)}
-                  aria-pressed={active}
-                  className={`min-h-[34px] rounded-[4px] text-[12px] font-medium transition cursor-pointer ${
-                    active
-                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'
-                  }`}
-                >
-                  {tf}
-                </button>
-              );
-            })}
-          </div>
+          <Timeframes value={timeframe} select={onSelectTimeframe} />
 
-          {/* Honest loading state when first fetching */}
-          {loading && !analysis && !analysisError ? (
-            <div className="py-6 space-y-3" aria-busy="true">
-              <div className="h-9 w-36 rounded-[4px] bg-[var(--bg-elevated)] animate-pulse" />
-              <div className="h-4 w-full rounded-[4px] bg-[var(--bg-elevated)] animate-pulse" />
-              <div className="h-4 w-3/4 rounded-[4px] bg-[var(--bg-elevated)] animate-pulse" />
-            </div>
+          {pending ? (
+            <p role="status" className="min-h-80 py-6 text-sm text-[var(--text-secondary)]">
+              {chartData ? 'Updating closed candles…' : `Loading ${symbol} · ${timeframe}…`}
+            </p>
           ) : (
             <>
               {/* THE VERDICT — unmistakable within 5 seconds */}
               <div className="space-y-2.5 pt-1 border-t border-[var(--border-subtle)]">
-                <div className="flex items-center justify-between gap-2 pt-3">
-                  <span className="text-[12px] text-[var(--text-muted)]">{lifecycle}</span>
-                  <span className="text-[11.5px] text-[var(--text-muted)]">{method.label}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
+                  <span className="text-[0.8125rem] text-[var(--text-muted)]">{lifecycle}</span>
+                  {analysis && (
+                    <button type="button" className="why-link" aria-haspopup="dialog" onClick={() => setSheet('WHY')}>
+                      Why this decision?
+                      <ChevronRight className="size-3.5" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
 
-                <div aria-live="polite" className={`text-[36px] sm:text-[42px] font-semibold tracking-[-0.03em] leading-none ${verdictColor}`}>
-                  {verdictLabel}
+                <div role="status" aria-atomic="true" className={`text-[2.5rem] sm:text-[3rem] font-semibold tracking-[-0.03em] leading-none ${verdictColor}`}>
+                  <span className="sr-only">{symbol} {timeframe} · {status.label} · </span>{verdictLabel}
                 </div>
 
-                <p className="text-[14px] text-[var(--text-secondary)] leading-relaxed max-w-[42ch]">
+                <p className="text-[0.9375rem] text-[var(--text-secondary)] leading-relaxed max-w-[48ch]">
                   {analysisError && !analysis ? analysisError : explanation}
                 </p>
               </div>
@@ -273,66 +250,47 @@ export function DecisionView({
               {/* TRADE PLAN — strictly ONLY when valid setup & usable market status */}
               {plan ? (
                 <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
-                  <div className="grid grid-cols-3 gap-3 font-mono-num">
+                  <dl className="levels">
                     <div>
-                      <div className="text-[11px] font-sans text-[var(--text-muted)]">Entry</div>
-                      <div className="text-[15px] font-semibold text-[var(--text-primary)] mt-1">
-                        {fmtPrice(plan.entry, d)}
-                      </div>
-                      <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
-                        {fmtPrice(plan.entry_zone[0], d)}–{fmtPrice(plan.entry_zone[1], d)}
-                      </div>
+                      <dt>Entry</dt>
+                      <dd>{fmtPrice(plan.entry, d)}</dd>
                     </div>
-
                     <div>
-                      <div className="text-[11px] font-sans text-[var(--text-muted)]">Stop loss</div>
-                      <div className="text-[15px] font-semibold text-[var(--bear)] mt-1">
-                        {fmtPrice(plan.sl, d)}
-                      </div>
-                      <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
-                        {plan.risk_pips} pips away
-                      </div>
+                      <dt>Stop loss</dt>
+                      <dd className="text-[var(--bear)]">{fmtPrice(plan.sl, d)}</dd>
                     </div>
-
                     <div>
-                      <div className="text-[11px] font-sans text-[var(--text-muted)]">Take profit</div>
-                      <div className="text-[15px] font-semibold text-[var(--bull)] mt-1">
-                        {fmtPrice(plan.tp2, d)}
-                      </div>
-                      <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                        TP1 {fmtPrice(plan.tp1, d)}
-                        <span className="ml-1.5 whitespace-nowrap">1:{plan.rr_tp2}</span>
-                      </div>
+                      <dt>Target 2</dt>
+                      <dd className="text-[var(--bull)]">{fmtPrice(plan.tp2, d)}</dd>
                     </div>
+                  </dl>
+                  <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-[var(--text-secondary)]">
+                    <span>Entry zone {fmtPrice(plan.entry_zone[0], d)}–{fmtPrice(plan.entry_zone[1], d)}</span>
+                    <span>Target 1 {fmtPrice(plan.tp1, d)}</span>
+                    <span>Stop {plan.risk_pips} pips · R:R 1:{plan.rr_tp2}</span>
                   </div>
-
-                  {/* Single quiet size preview when available */}
                   {riskResult && (
-                    <div className="flex items-center justify-between gap-2 text-[12px] pt-2 border-t border-[var(--border-subtle)]">
-                      <span className="text-[var(--text-muted)]">
+                    <button type="button" onClick={() => setSheet('SIZE')} aria-haspopup="dialog"
+                      className="w-full flex flex-wrap items-center justify-between gap-2 text-xs text-left min-h-11 border-t border-[var(--border-subtle)] hover:underline cursor-pointer">
+                      <span className="sr-only">Position size calculator · </span>
+                      <Calculator className="size-4 shrink-0" aria-hidden="true" />
+                      <span className="flex-auto text-[var(--text-secondary)]">
                         Risk {riskPct}% of ${balance.toLocaleString()}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setSheet('SIZE')}
-                        className={`font-mono-num font-medium cursor-pointer hover:underline ${
-                          riskResult.allowed ? 'text-[var(--text-primary)]' : 'text-[var(--bear)]'
-                        }`}
-                      >
-                        {riskResult.allowed
-                          ? `${riskResult.recommended_lots.toFixed(2)} lots max`
-                          : 'Too small for min lot'}
-                      </button>
-                    </div>
+                      <span className={riskResult.allowed ? 'font-mono-num' : 'text-[var(--bear)]'}>
+                        {riskResult.allowed ? `${riskResult.recommended_lots.toFixed(2)} lots max` : 'Size refused'}
+                      </span>
+                      <ChevronRight className="size-4 shrink-0" aria-hidden="true" />
+                    </button>
                   )}
                 </div>
               ) : null}
 
               {/* Primary Action + quiet secondary actions */}
-              <div className="pt-2 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
+              <div className="decision-actions mt-auto">
                 {status.kind === 'disconnected' ? (
                   <button type="button" onClick={onOpenConnections} className="btn-primary min-h-[44px] sm:min-h-[42px] w-full sm:w-auto sm:flex-1 whitespace-nowrap">
-                    Connect MT5
+                    {onRefresh ? 'Check connections' : 'Disconnect reader'}
                     <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
                 ) : (
@@ -342,13 +300,13 @@ export function DecisionView({
                   </button>
                 )}
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
                   {plan && (
                     <button
                       type="button"
                       onClick={handleCopy}
                       aria-label="Copy setup levels"
-                      className="btn-secondary min-h-[42px] flex-1 sm:flex-none px-3 whitespace-nowrap"
+                      className="btn-secondary min-h-[42px] flex-1 sm:flex-none px-2 whitespace-nowrap"
                     >
                       {copied ? <Check className="w-4 h-4 text-[var(--bull)]" /> : <Copy className="w-4 h-4" />}
                       <span>Copy</span>
@@ -361,7 +319,7 @@ export function DecisionView({
                       onClick={handleSave}
                       disabled={saving}
                       aria-label="Save setup"
-                      className="btn-secondary min-h-[42px] flex-1 sm:flex-none px-3 whitespace-nowrap"
+                      className="btn-secondary min-h-[42px] flex-1 sm:flex-none px-2 whitespace-nowrap"
                     >
                       <BookmarkPlus className="w-4 h-4" />
                       <span>Save</span>
@@ -373,7 +331,7 @@ export function DecisionView({
                       type="button"
                       onClick={onOpenAlert}
                       aria-label="Set price alert"
-                      className="btn-secondary min-h-[42px] w-[42px] p-0 shrink-0"
+                      className="btn-secondary min-h-[44px] w-[44px] p-0 shrink-0"
                     >
                       <Bell className="w-4 h-4" />
                     </button>
@@ -381,19 +339,20 @@ export function DecisionView({
 
                   {onRefresh && <button
                     type="button"
-                    disabled={loading}
+                    aria-busy={loading}
                     onClick={onRefresh}
                     aria-label="Refresh decision"
-                    className="btn-secondary min-h-[42px] w-[42px] p-0 shrink-0"
+                    className="btn-secondary min-h-[44px] w-[44px] p-0 shrink-0"
                   >
                     <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                   </button>}
                 </div>
               </div>
 
-              <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+              <p className="text-xs text-[var(--text-muted)] leading-normal">
+                {analysis && `${method.label} · `}
                 {status.kind === 'demo'
-                  ? 'Demo mode uses simulated prices. Research only — no automatic trading.'
+                  ? 'Simulated prices. Research only. No automatic trading.'
                   : analysis?.freshness?.instrument_note ?? 'Research only — no orders are placed automatically.'}
                 {analysis?.freshness?.last_candle_at
                   ? ` Last bar opened ${fmtUtcTime(analysis.freshness.last_candle_at)}.`
@@ -404,9 +363,9 @@ export function DecisionView({
         </section>
 
         {/* RIGHT: Calm Chart Preview (kept alongside decision on desktop, clean stack on mobile) */}
-        <section className="panel overflow-hidden flex flex-col">
-          <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[var(--border-subtle)]">
-            <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+        <section className="panel overflow-hidden flex flex-col lg:self-stretch">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[var(--border-subtle)]">
+            <div className="text-sm font-medium text-[var(--text-primary)]">
               {symbol} · {timeframe} price chart
             </div>
             <button
@@ -419,7 +378,7 @@ export function DecisionView({
             </button>
           </div>
           {chartData ? (
-            <div className="h-[280px] sm:h-[360px] lg:h-[430px] w-full bg-[var(--bg-surface)]">
+            <div className="h-[280px] sm:h-[360px] lg:min-h-[430px] lg:flex-1 w-full bg-[var(--bg-surface)]">
               <ProChart
                 analysis={chartData}
                 overlays={plan ? PREVIEW_OVERLAYS : PREVIEW_WITHOUT_PLAN}
@@ -428,98 +387,57 @@ export function DecisionView({
               />
             </div>
           ) : (
-            <div className="h-[260px] sm:h-[360px] lg:h-[430px] flex flex-col items-center justify-center gap-2 p-6 text-center">
-              <p className="text-[13px] font-medium text-[var(--text-primary)]">No chart data yet</p>
+            <div className="h-[280px] sm:h-[360px] lg:min-h-[430px] lg:flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center">
+              <p className="text-[13px] font-medium text-[var(--text-primary)]">{pending ? 'Loading chart…' : 'No chart data yet'}</p>
               <p className="text-[12px] text-[var(--text-muted)] max-w-xs">
-                {status.detail}
+                {!pending && status.detail}
               </p>
             </div>
           )}
         </section>
       </div>
 
-      {/* ONE-TAP DEEP RESEARCH LIST — flush hairline rows, progressive disclosure */}
-      <section aria-label="Research details" className="panel divide-y divide-[var(--border-subtle)] overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setSheet('WHY')}
-          className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <HelpCircle className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-            <div className="min-w-0">
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">Why this decision?</div>
-              <div className="text-[11.5px] text-[var(--text-muted)] truncate">
-                {analysis
-                  ? `${method.label} · Key signals and model status`
-                  : 'See how decisions are produced'}
-              </div>
-            </div>
-          </div>
-          <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-        </button>
-
-        {plan && (
-          <button
-            type="button"
-            onClick={() => setSheet('SIZE')}
-            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <Calculator className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">Position size calculator</div>
-                <div className="text-[11.5px] text-[var(--text-muted)] truncate">
-                  {riskResult
-                    ? riskResult.allowed
-                      ? `Up to ${riskResult.recommended_lots.toFixed(2)} lots (est. loss $${riskResult.actual_estimated_loss.toFixed(2)})`
-                      : 'Trade refused — minimum lot exceeds your risk budget'
-                    : 'Calculate safe lot size including trading costs'}
+      {(mtf || canShowJournal) && (
+        <section aria-label="Research details" className="panel grid sm:grid-flow-col sm:auto-cols-fr divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] overflow-hidden">
+          {mtf && (
+            <button
+              type="button"
+              onClick={() => setSheet('TFS')}
+              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <Layers className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">Other timeframes</div>
+                  <div className="text-[11.5px] text-[var(--text-muted)]">
+                    {mtf.alignment} ({mtf.bull_count} up / {mtf.bear_count} down across {mtf.rows.length} charts)
+                  </div>
                 </div>
               </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-          </button>
-        )}
+              <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
+            </button>
+          )}
 
-        {mtf && (
-          <button
-            type="button"
-            onClick={() => setSheet('TFS')}
-            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <Layers className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">Other timeframes</div>
-                <div className="text-[11.5px] text-[var(--text-muted)] truncate">
-                  {mtf.alignment} ({mtf.bull_count} up / {mtf.bear_count} down across 5 charts)
+          {canShowJournal && (
+            <button
+              type="button"
+              onClick={() => setSheet('JOURNAL')}
+              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <ListChecks className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">Saved setups</div>
+                  <div className="text-[11.5px] text-[var(--text-muted)]">
+                    {signals.length === 0 ? 'No saved setups yet' : `${signals.length} saved in your journal`}
+                  </div>
                 </div>
               </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-          </button>
-        )}
-
-        {canShowJournal && (
-          <button
-            type="button"
-            onClick={() => setSheet('JOURNAL')}
-            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <ListChecks className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">Saved setups</div>
-                <div className="text-[11.5px] text-[var(--text-muted)] truncate">
-                  {signals.length === 0 ? 'No saved setups yet' : `${signals.length} saved in your journal`}
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-          </button>
-        )}
-      </section>
+              <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
+            </button>
+          )}
+        </section>
+      )}
 
       {/* SHEET: Why this decision? */}
       <Sheet
@@ -569,7 +487,7 @@ export function DecisionView({
                     <div style={{ width: `${analysis.prediction.probabilities.flat}%`, background: 'var(--border-strong)' }} />
                     <div style={{ width: `${analysis.prediction.probabilities.down}%`, background: 'var(--bear)' }} />
                   </div>
-                  {analysis.prediction.model.oos_accuracy !== null && (
+                  {analysis.prediction.model.oos_accuracy != null && (
                     <p className="text-[11.5px] text-[var(--text-muted)]">
                       Out-of-sample accuracy: {analysis.prediction.model.oos_accuracy.toFixed(1)}%
                       {analysis.prediction.model.baseline_accuracy != null
@@ -626,7 +544,7 @@ export function DecisionView({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="dec-balance" className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
-                Account (USD)
+                {onSaveSignal ? 'Account (USD)' : 'Simulated balance (USD)'}
               </label>
               <input
                 id="dec-balance"
@@ -696,14 +614,17 @@ export function DecisionView({
         subtitle={`${meta.name} (${symbol})`}
         onClose={() => setSheet(null)}
       >
+        {!mtf?.rows.length && <p role="status">Timeframe comparison unavailable.</p>}
         <div className="divide-y divide-[var(--border-subtle)]">
           {(mtf?.rows ?? []).map((r) => (
             <button
               key={r.timeframe}
               type="button"
+              aria-pressed={timeframe === r.timeframe}
               onClick={() => {
                 onSelectTimeframe(r.timeframe);
                 setSheet(null);
+                queueMicrotask(focusTimeframe);
               }}
               className="w-full min-h-[48px] py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] px-2 rounded-[4px] cursor-pointer"
             >
@@ -735,7 +656,7 @@ export function DecisionView({
             </p>
           ) : (
             <div className="divide-y divide-[var(--border-subtle)]">
-              {signals.slice(0, 15).map((s) => {
+              {signals.map((s) => {
                 const sd = savedDigits(s.symbol, s.entry, s.sl, s.tp2);
                 return (
                   <div key={s.id} className="py-3 space-y-1.5">

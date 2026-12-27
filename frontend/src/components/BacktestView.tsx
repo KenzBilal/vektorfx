@@ -29,6 +29,7 @@ function EquityChart({ points, theme }: { points: Array<{ time: number; equity: 
     if (!el || points.length < 2) return;
     const borderColor = isDark ? '#242830' : '#dfe3e8';
     const chart = createChart(el, {
+      handleScroll: { vertTouchDrag: false },
       layout: {
         background: { type: ColorType.Solid, color: 'transparent' },
         textColor: isDark ? '#8e96a4' : '#555d6b',
@@ -44,7 +45,7 @@ function EquityChart({ points, theme }: { points: Array<{ time: number; equity: 
     });
 
     const profitable = points[points.length - 1].equity >= points[0].equity;
-    const lineColor = profitable ? (isDark ? '#2bb673' : '#157f52') : isDark ? '#e55365' : '#c43248';
+    const lineColor = profitable ? (isDark ? '#40c98a' : '#157f52') : isDark ? '#d03b51' : '#c43248';
     const topColor = profitable ? 'rgba(43,182,115,0.18)' : 'rgba(229,83,101,0.18)';
     const series = chart.addSeries(AreaSeries, {
       lineColor,
@@ -76,8 +77,10 @@ function EquityChart({ points, theme }: { points: Array<{ time: number; equity: 
 export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify, reader }: BacktestViewProps) {
   const [symbol, setSymbol] = useState<PairSymbol>(defaultSymbol);
   const [tf, setTf] = useState<Timeframe>(defaultTimeframe);
-  const [rr, setRr] = useState(2.0);
-  const [minConf, setMinConf] = useState(55);
+  const [target, setTarget] = useState('2');
+  const [score, setScore] = useState('55');
+  const rr = Number(target);
+  const minConf = Number(score);
   const [useCsv, setUseCsv] = useState(false);
   const [result, setResult] = useState<BacktestResponse | null>(null);
   const [running, setRunning] = useState(false);
@@ -130,13 +133,13 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
   };
 
   const d = result?.digits ?? (symbol === 'XAUUSD' ? 2 : 5);
-  const m = result?.metrics;
+  const m = result?.error ? undefined : result?.metrics;
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{result && !result.folds ? 'Historical simulation' : 'Walk-forward backtest'}</h1>
+          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{result?.folds ? 'Walk-forward backtest' : 'Historical simulation'}</h1>
           <p className="text-[11.5px] text-[var(--text-muted)]">
             Simulation only · Next-bar open entry, round-trip costs, conservative SL-first fills
           </p>
@@ -156,6 +159,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
               disabled={running}
               onChange={(e) => {
                 setResult(null);
+                setUseCsv(false);
                 (reader?.selectPair ?? setSymbol)(e.target.value as PairSymbol);
               }}
               className="field-input font-medium"
@@ -177,6 +181,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
               disabled={running}
               onChange={(e) => {
                 setResult(null);
+                setUseCsv(false);
                 (reader?.selectFrame ?? setTf)(e.target.value as Timeframe);
               }}
               className="field-input font-medium"
@@ -195,14 +200,14 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
             <input
               id="bt-rr"
               type="number"
-              step="0.25"
+              step="0.01"
               min="1"
               max="5"
-              value={rr}
+              value={target}
               disabled={running}
               onChange={(e) => {
                 setResult(null);
-                setRr(Number(e.target.value) || 2);
+                setTarget(e.target.value);
               }}
               className="field-input font-mono-num"
             />
@@ -216,11 +221,11 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
               type="number"
               min="45"
               max="90"
-              value={minConf}
+              value={score}
               disabled={running}
               onChange={(e) => {
                 setResult(null);
-                setMinConf(Number(e.target.value) || 55);
+                setScore(e.target.value);
               }}
               className="field-input font-mono-num"
             />
@@ -255,6 +260,9 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
         </div>
       </section>
 
+      {!running && !result && <p className="text-sm text-[var(--text-secondary)]" role="status">
+        Run test to simulate {symbol} · {tf} with these settings.
+      </p>}
       {result?.error && (
         <div role="alert" className="panel p-4 border-[var(--gold-border)] bg-[var(--gold-soft)] text-[12px] text-[var(--gold)]">
           {result.error}
@@ -285,7 +293,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
               </>
             )}
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)]">
+          {m.total_trades > 0 && <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)]">
             {[
               { label: 'Trades', value: String(m.total_trades), tone: 'text-[var(--text-primary)]' },
               { label: 'Win rate', value: `${m.win_rate ?? 0}%`, tone: (m.win_rate ?? 0) >= 45 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
@@ -299,7 +307,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
                 <div className={`font-mono-num text-[17px] font-semibold mt-0.5 ${k.tone}`}>{k.value}</div>
               </div>
             ))}
-          </div>
+          </div>}
         </section>
       )}
 
@@ -387,7 +395,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
       )}
 
       {/* Simulated trades: card list on mobile, table on >= sm */}
-      {result && result.trades.length > 0 && (
+      {result && !result.error && result.trades.length > 0 && (
         <section className="panel p-4">
           <h2 className="text-[13px] font-semibold text-[var(--text-primary)] mb-3">
             Simulated trades ({result.trades.length} of {m?.total_trades})

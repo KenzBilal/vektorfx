@@ -4,7 +4,6 @@ interface StatusBadgeProps {
   label: string;
   tone?: BadgeTone;
   dot?: boolean;
-  pulse?: boolean;
   className?: string;
 }
 
@@ -27,7 +26,7 @@ const TONE_STYLE: Record<BadgeTone, { cls: string; dot: string }> = {
   },
 };
 
-export function StatusBadge({ label, tone = 'neutral', dot = false, pulse = false, className = '' }: StatusBadgeProps) {
+export function StatusBadge({ label, tone = 'neutral', dot = false, className = '' }: StatusBadgeProps) {
   const t = TONE_STYLE[tone];
   return (
     <span
@@ -35,7 +34,7 @@ export function StatusBadge({ label, tone = 'neutral', dot = false, pulse = fals
     >
       {dot && (
         <span
-          className={`w-1.5 h-1.5 rounded-full shrink-0 ${pulse ? 'animate-pulse-dot' : ''}`}
+          className="w-1.5 h-1.5 rounded-full shrink-0"
           style={{ backgroundColor: t.dot }}
         />
       )}

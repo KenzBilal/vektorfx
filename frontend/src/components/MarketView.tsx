@@ -9,8 +9,9 @@ import {
   Sun,
 } from 'lucide-react';
 import { fmtPrice } from '../api';
+import { useViewFocus } from '../focus';
 import { useMarket } from '../useMarket';
-import { LOCAL_PAIRS, LOCAL_TFS, localEngine } from '../localEngine';
+import { LOCAL_PAIRS, localEngine } from '../localEngine';
 import {
   connection,
   LOCAL_ORIGIN,
@@ -23,6 +24,7 @@ import {
   type Snapshot,
 } from '../market';
 import { hasCurrentPlan, deriveMarketStatus } from '../plainLanguage';
+import { PairSelector, Timeframes } from './Selectors';
 import { DecisionView } from './DecisionView';
 import { AnalyzeView } from './AnalyzeView';
 import { BacktestView } from './BacktestView';
@@ -50,9 +52,9 @@ export function MarketConnect({
     return (
       <div className="flex items-center justify-between gap-3 px-1">
         <span className="text-[12px] text-[var(--text-muted)]">
-          Read-only MetaTrader 5 session · No trading actions enabled
+          MT5 session · No orders enabled
         </span>
-        <button type="button" className="btn-secondary min-h-[32px]" onClick={onExit}>
+        <button type="button" className="btn-secondary shrink-0 min-h-[32px]" onClick={onExit}>
           Disconnect
         </button>
       </div>
@@ -93,7 +95,7 @@ export function MarketConnect({
               id="reader-origin"
               aria-label="Reader HTTPS origin"
               className="field-input font-mono-num min-h-[40px]"
-              placeholder="https://reader.example.org"
+              placeholder="https://reader.example"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
             />
@@ -109,7 +111,7 @@ export function MarketConnect({
             className="field-input font-mono-num min-h-[40px]"
             type="password"
             autoComplete="off"
-            placeholder="Paste current session token"
+            placeholder="Paste session token"
             value={token}
             onChange={(e) => setToken(e.target.value)}
           />
@@ -183,8 +185,8 @@ export function MarketView({
       <section className="panel divide-y divide-[var(--border-subtle)] overflow-hidden">
         {LOCAL_PAIRS.map((pair) => {
           const q = data?.quotes[pair];
-          const fresh = q?.state === 'fresh';
-          const stateLabel = q?.state ?? (data?.state === 'connected' ? 'waiting' : data?.state ?? 'offline');
+          const fresh = q?.state === 'fresh' && q.session === 'open';
+          const stateLabel = q?.session === 'closed' ? 'Closed' : q?.state ?? (data?.state === 'connected' ? 'waiting' : data?.state ?? 'offline');
           return (
             <button
               key={pair}
@@ -193,12 +195,12 @@ export function MarketView({
               className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-[var(--bg-hover)] transition cursor-pointer"
             >
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[14px] font-semibold text-[var(--text-primary)]">{pair}</span>
                   <StatusBadge label={stateLabel} tone={fresh ? 'bull' : 'warn'} />
                 </div>
                 {q ? (
-                  <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 truncate">
+                  <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
                     {q.alias} · Session {q.session} · {q.age_seconds}s old
                   </div>
                 ) : (
@@ -230,23 +232,7 @@ export function MarketView({
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px] items-start">
       <section className="panel overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)]">
-          <div className="flex items-center gap-0.5 p-0.5 rounded-[5px] bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
-            {LOCAL_TFS.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => onFrame(tf)}
-                aria-pressed={tf === timeframe}
-                className={`px-2.5 min-h-[30px] rounded-[3px] text-[11.5px] font-medium cursor-pointer transition ${
-                  tf === timeframe
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'
-                }`}
-              >
-                {tf}
-              </button>
-            ))}
-          </div>
+          <Timeframes value={timeframe} select={onFrame} />
           <span className="text-[11.5px] text-[var(--text-muted)]">
             Closed bars · {data?.history.state ?? 'waiting'}
           </span>
@@ -309,6 +295,7 @@ function ReaderAnalysis({
   selectFrame,
   onOpenChart,
   onReconnect,
+  onNotify,
   sizing,
   setSizing,
 }: {
@@ -321,8 +308,15 @@ function ReaderAnalysis({
   selectFrame: (tf: Timeframe) => void;
   onOpenChart: () => void;
   onReconnect: () => void;
+  onNotify: (message: string) => void;
 }) {
   const [refreshTick, setRefreshTick] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = () => {
+    setRefreshing(true);
+    setError('');
+    setRefreshTick(t => t + 1);
+  };
   const [result, setAnalysis] = useState<(AnalysisResponse & { revision: string }) | null>(null);
   const [error, setError] = useState('');
   const { balance, risk } = sizing;
@@ -349,7 +343,8 @@ function ReaderAnalysis({
             setAnalysis(null);
             setError('MT5 analysis unavailable. Check the reader and retry.');
           }
-        });
+        })
+        .finally(() => { if (!stopped) setRefreshing(false); });
     }, 0);
     return () => {
       stopped = true;
@@ -386,7 +381,7 @@ function ReaderAnalysis({
         status={status}
         mtf={null}
         signals={[]}
-        loading={!current && !error}
+        loading={refreshing || (!current && !error)}
         theme={theme}
         livePrice={quote.bid}
         spreadPips={spreadPips}
@@ -394,13 +389,10 @@ function ReaderAnalysis({
         riskPct={risk}
         onChangeRisk={(balance, risk) => setSizing({ balance, risk })}
         onSelectTimeframe={selectFrame}
-        onRefresh={() => {
-          setError('');
-          setRefreshTick((t) => t + 1);
-        }}
+        onRefresh={refresh}
         onOpenCharts={onOpenChart}
         onOpenConnections={onReconnect}
-        onNotify={() => {}}
+        onNotify={onNotify}
         fallbackPrice={quote.bid}
         fallbackDigits={quote.digits}
       />
@@ -416,7 +408,7 @@ function ReaderAnalysis({
       updating={updating}
       livePrice={quote.bid}
       analysisError={error}
-      loading={!analysis && !error}
+      loading={refreshing || (!analysis && !error)}
       mtf={null}
       signals={[]}
       spreadPips={spreadPips}
@@ -424,12 +416,9 @@ function ReaderAnalysis({
       riskPct={risk}
       onChangeRisk={(balance, risk) => setSizing({ balance, risk })}
       onSelectTimeframe={selectFrame}
-      onRefresh={() => {
-        setError('');
-        setRefreshTick((t) => t + 1);
-      }}
+      onRefresh={refresh}
       onOpenConnections={onReconnect}
-      onNotify={() => {}}
+      onNotify={onNotify}
     />
   );
 }
@@ -458,12 +447,12 @@ function ConnectedMarket({
   const quote = data?.quotes[symbol];
   const [view, setView] = useState<ReaderTab>('Decision');
   const [notice, setNotice] = useState('');
-  const activePair = useRef<HTMLButtonElement>(null);
-  const hasQuote = !!quote;
   useEffect(() => {
-    activePair.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [symbol, hasQuote]);
-  useEffect(() => window.scrollTo(0, 0), [view]);
+    if (!notice || view === 'Backtest') return;
+    const timer = window.setTimeout(() => setNotice(''), 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice, view]);
+  useViewFocus(view);
   const [sizing, setSizing] = useState({ balance: 10000, risk: 1 });
   const live = Boolean(data && marketLive(data));
   const minimum = view === 'Backtest' ? 200 : 80;
@@ -495,39 +484,23 @@ function ConnectedMarket({
   );
 
   return (
-    <div className="space-y-4 pb-16 lg:pb-0">
+    <div className="reader space-y-4 pb-16 lg:pb-0">
       {/* Compact instrument selector & desktop reader nav */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
-          {LOCAL_PAIRS.map((pair) => {
-            const q = data?.quotes[pair];
-            const active = pair === symbol;
-            return (
-              <button
-                key={pair}
-                ref={active ? activePair : null}
-                type="button"
-                onClick={() => selectPair(pair)}
-                aria-pressed={active}
-                className={`flex items-center gap-2 px-3 min-h-[34px] rounded-[5px] border whitespace-nowrap transition cursor-pointer shrink-0 ${
-                  active
-                    ? 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
-                    : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
-                }`}
-              >
-                <span className="text-[12px] font-semibold">{pair}</span>
-                {q && <span className="font-mono-num text-[11px]">{fmtPrice(q.bid, q.digits)}</span>}
-              </button>
-            );
-          })}
-        </div>
+        <PairSelector symbol={symbol} select={selectPair} quote={pair => {
+          const q = data?.quotes[pair];
+          return {
+            price: fmtPrice(q?.bid, q?.digits ?? 5),
+            warning: q?.session === 'closed' ? 'Closed' : q && q.state !== 'fresh' ? q.state : undefined,
+          };
+        }} />
 
-        <div className="hidden lg:flex items-center gap-1">
+        <nav aria-label="Reader navigation" className="hidden lg:flex items-center gap-1">
           {READER_TABS.map((t) => (
             <button
               key={t.id}
               type="button"
-              aria-pressed={view === t.id}
+              aria-current={view === t.id ? 'page' : undefined}
               className={view === t.id ? 'btn-primary min-h-[32px]' : 'btn-ghost min-h-[32px]'}
               onClick={() => {
                 setNotice('');
@@ -537,16 +510,20 @@ function ConnectedMarket({
               {t.label}
             </button>
           ))}
-        </div>
+        </nav>
       </div>
 
-      {error && (
+      {notice && view !== 'Backtest' && (
+        <p role="status" className="toast pointer-events-none fixed bottom-18 lg:bottom-4 right-3 z-50 panel p-3 text-sm">{notice}</p>
+      )}
+
+      {error && view !== 'Decision' && (
         <p role="alert" className="panel px-3.5 py-2.5 text-[12px] text-[var(--gold)] border-[var(--gold-border)] bg-[var(--gold-soft)]">
           {error}
         </p>
       )}
 
-      {view !== 'Decision' && view !== 'Quotes' && !ready && (
+      {view !== 'Decision' && view !== 'Quotes' && !ready && data && (
         <p role="status" className="text-[12px] text-[var(--gold)]">
           {statusMeta.label} · {view === 'Backtest' ? 'Backtest' : 'Analysis'} needs an open session and at least {minimum} fresh closed bars.
         </p>
@@ -575,6 +552,7 @@ function ConnectedMarket({
           selectFrame={selectFrame}
           onOpenChart={() => setView('Analysis')}
           onReconnect={onExit}
+          onNotify={setNotice}
           sizing={sizing}
           setSizing={setSizing}
         />
@@ -609,8 +587,9 @@ function ConnectedMarket({
           timeframe={frame}
           analysis={null}
           analysisError={
-            error || (!live && statusMeta.detail) ||
-            `Waiting for an open session, fresh quote, and at least ${minimum} verified closed bars.`
+            error || (data && (quote?.session === 'open' && !rows?.length
+              ? 'Waiting for closed candles from MT5.'
+              : !live ? statusMeta.detail : `Waiting for at least ${minimum} verified closed bars.`))
           }
           status={statusMeta}
           mtf={null}
@@ -700,9 +679,9 @@ export default function MarketApp() {
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-12 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <h1 className="text-[13.5px] font-semibold tracking-tight truncate">VektorFX · MT5</h1>
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 min-h-12 flex items-center justify-between gap-1">
+          <div className="flex items-center flex-wrap gap-x-2 min-w-0">
+            <h1 className="text-[13.5px] font-semibold tracking-tight">VektorFX · MT5</h1>
             <StatusBadge
               label={active ? 'Read only' : session === 'expired' ? 'Expired' : 'Disconnected'}
               tone={session === 'expired' ? 'warn' : 'neutral'}

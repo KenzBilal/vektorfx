@@ -69,8 +69,13 @@ export function BridgeView({
     setTimeout(() => window.location.reload(), 650);
   };
 
-  const copyText = (txt: string, key: string) => {
-    navigator.clipboard.writeText(txt).catch(() => {});
+  const copyText = async (txt: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(txt);
+    } catch {
+      onNotify('Clipboard unavailable. Select and copy the text manually.');
+      return;
+    }
     setCopiedCmd(key);
     onNotify('Copied to clipboard.');
     setTimeout(() => setCopiedCmd(null), 1600);
@@ -178,7 +183,7 @@ export function BridgeView({
                   setReadTokInput('');
                   setAdminTokInput('');
                 }}
-                placeholder="https://backend.example.com"
+                placeholder="https://api.example"
                 className="field-input font-mono-num"
               />
             </div>
@@ -193,13 +198,13 @@ export function BridgeView({
                   autoComplete="off"
                   value={readTokInput}
                   onChange={(e) => setReadTokInput(e.target.value)}
-                  placeholder="Read token for market stream"
+                  placeholder="Market stream"
                   className="field-input font-mono-num"
                 />
               </div>
               <div>
                 <label htmlFor="admin-tok" className="block text-[10.5px] text-[var(--text-muted)] mb-1">
-                  Admin token
+                  Admin token · Signals, alerts, CSV and settings
                 </label>
                 <input
                   id="admin-tok"
@@ -207,7 +212,7 @@ export function BridgeView({
                   autoComplete="off"
                   value={adminTokInput}
                   onChange={(e) => setAdminTokInput(e.target.value)}
-                  placeholder="For signals, alerts, CSV, settings"
+                  placeholder="Admin access"
                   className="field-input font-mono-num"
                 />
               </div>
@@ -308,7 +313,7 @@ export function BridgeView({
           </summary>
           <div className="px-4 pb-4 space-y-2.5 text-[12px] text-[var(--text-secondary)]">
             <div className="flex items-center justify-between gap-2 p-2.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono-num text-[11px] min-w-0">
-              <code className="truncate min-w-0">pip install MetaTrader5 httpx</code>
+              <code className="break-all min-w-0">pip install MetaTrader5 httpx</code>
               <button
                 type="button"
                 aria-label="Copy pip install command"
@@ -319,7 +324,7 @@ export function BridgeView({
               </button>
             </div>
             <div className="flex items-center justify-between gap-2 p-2.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono-num text-[11px] min-w-0">
-              <code className="truncate min-w-0">{pyCmd}</code>
+              <code className="break-all min-w-0">{pyCmd}</code>
               <button
                 type="button"
                 aria-label="Copy connector command"
@@ -354,7 +359,7 @@ export function BridgeView({
             </span>
           </div>
 
-          {status ? (
+          {status?.pairs && Object.keys(status.pairs).length > 0 ? (
             <>
               {/* Mobile cards */}
               <div className="sm:hidden space-y-2">
@@ -413,7 +418,7 @@ export function BridgeView({
               </div>
             </>
           ) : (
-            <p className="text-[12px] text-[var(--text-muted)]">No bridge status loaded.</p>
+            <p className="text-[12px] text-[var(--text-muted)]">{status ? 'Waiting for the first bridge quotes.' : 'No bridge status loaded.'}</p>
           )}
         </section>
 
@@ -422,7 +427,7 @@ export function BridgeView({
           <div className="flex items-center justify-between text-[11.5px] p-2.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
             <span className="text-[var(--text-muted)]">Bridge key</span>
             <span className="text-[var(--text-primary)] font-medium">
-              {settings?.bridge_key_configured ? 'Configured (env)' : 'Not set'}
+              {!settings ? 'Unknown' : settings.bridge_key_configured ? 'Configured (env)' : 'Not set'}
             </span>
           </div>
           <div>
@@ -434,7 +439,7 @@ export function BridgeView({
               type="url"
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
-              placeholder={settings?.webhook_url_configured ? 'Configured — enter URL to replace' : 'https://discord.com/api/webhooks/…'}
+              placeholder={settings?.webhook_url_configured ? 'Set · Enter new URL' : 'https://…'}
               className="field-input"
             />
           </div>
@@ -456,9 +461,9 @@ export function BridgeView({
           {alerts.length > 0 && (
             <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
               <div className="text-[11px] font-medium text-[var(--text-secondary)]">
-                Active alerts ({alerts.length})
+                Price alerts ({alerts.length})
               </div>
-              {alerts.slice(0, 6).map((a) => (
+              {alerts.map((a) => (
                 <div key={a.id} className="flex items-center justify-between text-[11.5px] font-mono-num py-1">
                   <span>
                     <strong className="font-sans">{a.symbol}</strong> {a.condition === 'PRICE_ABOVE' ? '≥' : '≤'}{' '}

@@ -56,6 +56,7 @@ export function AlertModal({ symbol, currentPrice, digits, onClose, onSubmit }: 
             <button
               type="button"
               key={c}
+              aria-pressed={condition === c}
               onClick={() => {
                 setCondition(c);
                 setTarget((currentPrice + (c === 'PRICE_ABOVE' ? step : -step)).toFixed(digits));
@@ -93,7 +94,7 @@ export function AlertModal({ symbol, currentPrice, digits, onClose, onSubmit }: 
           <input
             id="alert-note"
             type="text"
-            placeholder="e.g. Break above H4 resistance"
+            placeholder="e.g. H4 resistance"
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             className="field-input min-h-[40px]"
