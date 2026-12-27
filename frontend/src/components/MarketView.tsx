@@ -22,7 +22,7 @@ import {
   type Connection,
   type Snapshot,
 } from '../market';
-import { deriveMarketStatus } from '../plainLanguage';
+import { hasCurrentPlan, deriveMarketStatus } from '../plainLanguage';
 import { DecisionView } from './DecisionView';
 import { AnalyzeView } from './AnalyzeView';
 import { BacktestView } from './BacktestView';
@@ -300,7 +300,7 @@ export function MarketView({
   );
 }
 
-// Remount on a new export revision, not on every bid/ask update.
+// Keep the chart mounted, but never carry a setup into a new revision.
 function ReaderAnalysis({
   mode,
   data,
@@ -323,7 +323,7 @@ function ReaderAnalysis({
   onReconnect: () => void;
 }) {
   const [refreshTick, setRefreshTick] = useState(0);
-  const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
+  const [result, setAnalysis] = useState<(AnalysisResponse & { revision: string }) | null>(null);
   const [error, setError] = useState('');
   const { balance, risk } = sizing;
   const quote = data.quotes[data.symbol]!;
@@ -357,27 +357,36 @@ function ReaderAnalysis({
     };
   }, [session, revision, refreshTick]);
 
-  const spreadPips = analysis ? (quote.ask - quote.bid) / analysis.pip_size : undefined;
+  const updating = !!result && result.revision !== revision;
+  const current = updating ? null : result;
+  const spreadPips = current ? (quote.ask - quote.bid) / current.pip_size : undefined;
   const status = deriveMarketStatus({
     source: 'MT5',
     isSynthetic: false,
     isLive: marketLive(data),
     isStale: quote.state !== 'fresh' || data.history.state !== 'available',
     marketClosed: quote.session === 'closed',
-    hasError: Boolean(error && !analysis),
   });
+
+  const showPlan = hasCurrentPlan(current, status, quote.bid);
+  const analysis = useMemo(() => {
+    if (!result) return null;
+    if (updating) return { ...result, trade_plan: null, forecast_path: [] };
+    return result.trade_plan && !showPlan ? { ...result, trade_plan: null } : result;
+  }, [result, updating, showPlan]);
 
   if (mode === 'Decision') {
     return (
       <DecisionView
         symbol={data.symbol}
         timeframe={data.timeframe}
-        analysis={analysis}
+        analysis={updating ? null : analysis}
+        fallbackChart={analysis}
         analysisError={error || null}
         status={status}
         mtf={null}
         signals={[]}
-        loading={!analysis && !error}
+        loading={!current && !error}
         theme={theme}
         livePrice={quote.bid}
         spreadPips={spreadPips}
@@ -387,7 +396,6 @@ function ReaderAnalysis({
         onSelectTimeframe={selectFrame}
         onRefresh={() => {
           setError('');
-          setAnalysis(null);
           setRefreshTick((t) => t + 1);
         }}
         onOpenCharts={onOpenChart}
@@ -405,6 +413,8 @@ function ReaderAnalysis({
       timeframe={data.timeframe}
       theme={theme}
       analysis={analysis}
+      updating={updating}
+      livePrice={quote.bid}
       analysisError={error}
       loading={!analysis && !error}
       mtf={null}
@@ -416,7 +426,6 @@ function ReaderAnalysis({
       onSelectTimeframe={selectFrame}
       onRefresh={() => {
         setError('');
-        setAnalysis(null);
         setRefreshTick((t) => t + 1);
       }}
       onOpenConnections={onReconnect}
@@ -449,6 +458,12 @@ function ConnectedMarket({
   const quote = data?.quotes[symbol];
   const [view, setView] = useState<ReaderTab>('Decision');
   const [notice, setNotice] = useState('');
+  const activePair = useRef<HTMLButtonElement>(null);
+  const hasQuote = !!quote;
+  useEffect(() => {
+    activePair.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }, [symbol, hasQuote]);
+  useEffect(() => window.scrollTo(0, 0), [view]);
   const [sizing, setSizing] = useState({ balance: 10000, risk: 1 });
   const live = Boolean(data && marketLive(data));
   const minimum = view === 'Backtest' ? 200 : 80;
@@ -460,20 +475,23 @@ function ConnectedMarket({
     isLive: live,
     isStale: Boolean(data && !live && quote?.session !== 'closed'),
     marketClosed: quote?.session === 'closed',
-    hasError: Boolean(error && !data),
+    hasError: Boolean(error || (data && data.state !== 'stale' &&
+      (data.state !== 'connected' || !quote))),
   });
 
+  const rows = data?.history.bars;
+  const digits = quote?.digits;
   const fallbackChart = useMemo(
     () =>
-      data?.history.bars.length && quote?.digits !== undefined
+      rows?.length && digits !== undefined
         ? {
             symbol,
             timeframe: frame,
-            digits: quote.digits,
-            bars: localEngine.enrichBars(data.history.bars, quote.digits).bars,
+            digits,
+            bars: localEngine.enrichBars(rows, digits).bars,
           }
         : null,
-    [data, quote, symbol, frame]
+    [rows, digits, symbol, frame]
   );
 
   return (
@@ -487,6 +505,7 @@ function ConnectedMarket({
             return (
               <button
                 key={pair}
+                ref={active ? activePair : null}
                 type="button"
                 onClick={() => selectPair(pair)}
                 aria-pressed={active}
@@ -524,6 +543,12 @@ function ConnectedMarket({
       {error && (
         <p role="alert" className="panel px-3.5 py-2.5 text-[12px] text-[var(--gold)] border-[var(--gold-border)] bg-[var(--gold-soft)]">
           {error}
+        </p>
+      )}
+
+      {view !== 'Decision' && view !== 'Quotes' && !ready && (
+        <p role="status" className="text-[12px] text-[var(--gold)]">
+          {statusMeta.label} · {view === 'Backtest' ? 'Backtest' : 'Analysis'} needs an open session and at least {minimum} fresh closed bars.
         </p>
       )}
 
@@ -584,7 +609,7 @@ function ConnectedMarket({
           timeframe={frame}
           analysis={null}
           analysisError={
-            error ||
+            error || (!live && statusMeta.detail) ||
             `Waiting for an open session, fresh quote, and at least ${minimum} verified closed bars.`
           }
           status={statusMeta}
@@ -598,7 +623,6 @@ function ConnectedMarket({
           riskPct={sizing.risk}
           onChangeRisk={(balance, risk) => setSizing({ balance, risk })}
           onSelectTimeframe={selectFrame}
-          onRefresh={() => {}}
           onOpenCharts={() => setView('Analysis')}
           onOpenConnections={onExit}
           onNotify={() => {}}
@@ -667,6 +691,7 @@ export default function MarketApp() {
       root.classList.add('dark');
       root.classList.remove('light');
     }
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#f2f3f5' : '#0c0d0f');
     if (typeof localStorage !== 'undefined') localStorage.setItem('vektorfx-theme', theme);
   }, [theme]);
 
@@ -679,8 +704,8 @@ export default function MarketApp() {
           <div className="flex items-center gap-2.5 min-w-0">
             <h1 className="text-[13.5px] font-semibold tracking-tight truncate">VektorFX · MT5</h1>
             <StatusBadge
-              label={active ? 'Connected' : session === 'expired' ? 'Expired' : 'Disconnected'}
-              tone={active ? 'bull' : session === 'expired' ? 'warn' : 'neutral'}
+              label={active ? 'Read only' : session === 'expired' ? 'Expired' : 'Disconnected'}
+              tone={session === 'expired' ? 'warn' : 'neutral'}
               dot
             />
           </div>
@@ -693,7 +718,7 @@ export default function MarketApp() {
             >
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
-            <a href="#" className="btn-ghost text-[12px]">
+            <a href="#" aria-label="Standard app" className="btn-ghost text-[12px]">
               <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Standard app</span>
             </a>

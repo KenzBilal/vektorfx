@@ -18,6 +18,7 @@ export interface FreshnessInfo {
 }
 
 export interface Quote {
+  digits?: number;
   symbol: PairSymbol;
   broker_symbol?: string | null;
   bid: number | null;
@@ -331,6 +332,7 @@ export interface MTFResponse {
 }
 
 export interface BacktestResponse {
+  digits?: number;
   symbol: PairSymbol;
   timeframe: Timeframe;
   source: string;
@@ -347,7 +349,7 @@ export interface BacktestResponse {
   metrics: {
     total_trades?: number;
     win_rate?: number;
-    profit_factor?: number;
+    profit_factor?: number | null;
     expected_r?: number;
     total_return_pct?: number;
     max_drawdown_pct?: number;
@@ -434,6 +436,8 @@ export interface MT5Status {
       timeframes: string[];
       bars_count: Record<string, number>;
       last_candle_at?: Record<string, number>;
+      digits?: number;
+      market_closed?: boolean;
       last_bid: number | null;
       last_ask: number | null;
       spread_pips: number | null;

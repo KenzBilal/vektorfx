@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useMemo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cable,
   CandlestickChart,
@@ -21,7 +21,7 @@ import type {
 } from './types';
 import { api, fmtPrice, getReadToken, getWsUrl, hasLiveBackend } from './api';
 import { localEngine } from './localEngine';
-import { deriveMarketStatus } from './plainLanguage';
+import { hasCurrentPlan, deriveMarketStatus } from './plainLanguage';
 import { DecisionView } from './components/DecisionView';
 import { AnalyzeView } from './components/AnalyzeView';
 import { AlertModal } from './components/AlertModal';
@@ -71,9 +71,12 @@ export function App() {
   );
 
   const [source, setSource] = useState<string>('UNAVAILABLE');
+  const [now, setNow] = useState(Date.now);
   const [wsOnline, setWsOnline] = useState(false);
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
-  const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
+  const requestId = useRef(0);
+  const overviewId = useRef(0);
+  const [response, setAnalysis] = useState<AnalysisResponse | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [mtf, setMtf] = useState<MTFResponse | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -95,6 +98,13 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  useEffect(() => window.scrollTo(0, 0), [view, chartSub]);
+  const hasQuote = !!quotes[symbol];
+  const activePair = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    activePair.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }, [symbol, hasQuote]);
+
   // Theme sync
   useEffect(() => {
     const root = document.documentElement;
@@ -114,6 +124,7 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === '1') setView('DECISION');
       else if (e.key === '2') setView('CHARTS');
@@ -150,52 +161,80 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    loadMeta();
+    const timer = window.setTimeout(loadMeta, 0);
+    return () => window.clearTimeout(timer);
   }, [loadMeta]);
 
   // Load analysis + MTF for active pair/timeframe
-  const loadAnalyze = useCallback(async (sym: PairSymbol, tf: Timeframe) => {
-    setLoadingAnalyze(true);
-    setAnalysisError(null);
+  const loadAnalyze = useCallback(async (sym: PairSymbol, tf: Timeframe, background = false) => {
+    const id = ++requestId.current;
+    if (!background) {
+      setLoadingAnalyze(true);
+      setMtf(null);
+      api.getMTF(sym).then(m => {
+        if (id === requestId.current) setMtf(m);
+      }).catch(() => {});
+    }
     try {
-      const [a, m] = await Promise.all([api.analyze(sym, tf), api.getMTF(sym)]);
+      const a = await api.analyze(sym, tf);
+      if (id !== requestId.current) return;
+      if (a.symbol !== sym || a.timeframe !== tf) throw new Error('Analysis does not match the selection.');
+      setNow(Date.now());
       setAnalysis(a);
-      setMtf(m);
+      setAnalysisError(null);
       setSource(a.source);
     } catch (e) {
+      if (id !== requestId.current) return;
       const msg = (e as Error).message || 'Market data unavailable.';
       setAnalysis(null);
       setMtf(null);
       setAnalysisError(msg);
-      notify(msg);
+      if (!background) notify(msg);
     } finally {
-      setLoadingAnalyze(false);
+      if (id === requestId.current) setLoadingAnalyze(false);
     }
   }, [notify]);
 
   const loadOverview = useCallback(async (tf: Timeframe) => {
+    const id = ++overviewId.current;
+    setOverview(null);
     setLoadingOverview(true);
     setOverviewError(null);
     try {
       const ov = await api.getOverview(tf);
+      if (id !== overviewId.current) return;
       setOverview(ov);
-      setSource(ov.source);
     } catch (e) {
+      if (id !== overviewId.current) return;
       const msg = (e as Error).message || 'Market overview unavailable.';
       setOverview(null);
       setOverviewError(msg);
       notify(msg);
     } finally {
-      setLoadingOverview(false);
+      if (id === overviewId.current) setLoadingOverview(false);
     }
   }, [notify]);
 
   useEffect(() => {
-    loadAnalyze(symbol, timeframe);
+    requestId.current++;
+    const timer = window.setTimeout(() => {
+      setAnalysis(null);
+      setAnalysisError(null);
+      loadAnalyze(symbol, timeframe);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [symbol, timeframe, loadAnalyze]);
 
   useEffect(() => {
-    if (view === 'CHARTS' && chartSub === 'MARKETS') loadOverview(timeframe);
+    if (view === 'CHARTS' && chartSub === 'MARKETS') {
+      overviewId.current++;
+      const timer = window.setTimeout(() => loadOverview(timeframe), 0);
+      return () => {
+        window.clearTimeout(timer);
+      };
+    }
     if (view === 'BRIDGE') {
       api.getMT5Status().then(setMt5Status).catch(() => {});
       api.getAlerts().then((r) => setAlerts(r.alerts)).catch(() => {});
@@ -207,14 +246,14 @@ export function App() {
     const id = window.setInterval(() => {
       if (document.hidden) return;
       if (view === 'DECISION' || (view === 'CHARTS' && chartSub === 'CHART')) {
-        api.analyze(symbol, timeframe).then(setAnalysis).catch(() => {});
+        void loadAnalyze(symbol, timeframe, true);
       } else if (view === 'BRIDGE') {
         api.getAlerts().then((r) => setAlerts(r.alerts)).catch(() => {});
         api.getMT5Status().then(setMt5Status).catch(() => {});
       }
     }, 20_000);
     return () => window.clearInterval(id);
-  }, [view, chartSub, symbol, timeframe]);
+  }, [view, chartSub, symbol, timeframe, loadAnalyze]);
 
   // Live stream: authenticated WS message or standalone demo ticker
   useEffect(() => {
@@ -265,6 +304,7 @@ export function App() {
         try {
           const msg = JSON.parse(evt.data);
           setWsOnline(true);
+          setNow(Date.now());
           if (msg.source) setSource(msg.source);
           if (Array.isArray(msg.quotes)) {
             setQuotes((prev) => {
@@ -364,24 +404,37 @@ export function App() {
     api.updateSettings({ account_balance: bal, risk_pct: risk }).catch(() => {});
   };
 
+  const selected = useMemo(() => response?.symbol === symbol && response.timeframe === timeframe &&
+    response.source === source ? response : null, [response, symbol, timeframe, source]);
   const liveActiveQuote = quotes[symbol]?.source === source ? quotes[symbol] : undefined;
-  const isRealLive =
-    wsOnline &&
-    Boolean(liveActiveQuote?.updated_at) &&
-    !liveActiveQuote?.is_stale &&
-    !liveActiveQuote?.market_closed &&
-    analysis?.symbol === symbol &&
-    analysis.timeframe === timeframe &&
-    Boolean(analysis.freshness?.is_live);
+  const fresh = selected?.freshness;
+  const period = { M5: 300, M15: 900, H1: 3600, H4: 14400, D1: 86400 }[timeframe];
+  const expires = Math.min((liveActiveQuote?.updated_at ?? 0) + 30,
+    (fresh?.last_closed_candle_at ?? 0) + period * 2 + 30, (selected?.updated_at ?? 0) + 30) * 1000;
+  useEffect(() => {
+    if (source !== 'MT5' || !expires) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [source, expires]);
+
+  const isRealLive = wsOnline && now < expires && !!liveActiveQuote?.mid &&
+    !liveActiveQuote.is_stale && !liveActiveQuote.market_closed &&
+    fresh?.source === 'MT5' && fresh.is_live && !fresh.error && !fresh.is_delayed && !fresh.is_synthetic &&
+    fresh.last_closed_candle_at === selected?.bars.at(-1)?.time &&
+    fresh.last_closed_candle_at === fresh.last_candle_at &&
+    fresh.broker_symbol === liveActiveQuote.broker_symbol;
 
   const marketStatus = deriveMarketStatus({
     source,
-    isSynthetic: analysis?.is_synthetic ?? source === 'DEMO',
+    isSynthetic: selected?.is_synthetic,
     isLive: isRealLive,
-    isStale: Boolean(analysis?.freshness?.is_stale || liveActiveQuote?.is_stale),
-    marketClosed: Boolean(analysis?.freshness?.market_closed || liveActiveQuote?.market_closed),
-    hasError: Boolean(analysisError && !analysis),
+    isStale: Boolean(fresh?.is_stale || liveActiveQuote?.is_stale),
+    marketClosed: Boolean(fresh?.market_closed || liveActiveQuote?.market_closed),
+    hasError: Boolean((analysisError && !selected) || (source === 'MT5' && !wsOnline)),
   });
+  const showPlan = hasCurrentPlan(selected, marketStatus, liveActiveQuote?.mid);
+  const withoutPlan = useMemo(() => response ? { ...response, trade_plan: null } : null, [response]);
+  const analysis = selected?.trade_plan && !showPlan ? withoutPlan : selected;
 
   return (
     <div className="min-h-screen w-full overflow-x-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -477,12 +530,13 @@ export function App() {
         <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
           <div className="max-w-[1440px] mx-auto px-2.5 sm:px-5 flex items-center gap-1 overflow-x-auto no-scrollbar h-11 lg:h-10">
             {PAIR_LIST.map(({ symbol: sym, digits }) => {
-              const q = quotes[sym];
+              const q = quotes[sym]?.source === source ? quotes[sym] : undefined;
               const active = sym === symbol;
               const up = (q?.change_pct ?? 0) >= 0;
               return (
                 <button
                   key={sym}
+                  ref={active ? activePair : null}
                   type="button"
                   onClick={() => {
                     setSymbol(sym);
@@ -497,7 +551,7 @@ export function App() {
                 >
                   <span className="text-[12px] font-semibold tracking-tight">{sym}</span>
                   <span className="font-mono-num text-[11.5px]">
-                    {q ? fmtPrice(q.mid, digits) : '—'}
+                    {q ? fmtPrice(q.mid, q.digits ?? digits) : '—'}
                   </span>
                   {q && (
                     <span
@@ -514,7 +568,7 @@ export function App() {
             })}
             <a
               href="#mt5"
-              className="ml-auto hidden lg:inline-flex items-center text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0 pl-4 transition"
+              className="ml-auto inline-flex items-center text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0 pl-4 transition"
             >
               MT5 Reader →
             </a>
@@ -531,12 +585,13 @@ export function App() {
             analysis={analysis}
             analysisError={analysisError}
             status={marketStatus}
-            mtf={mtf}
+            fallbackDigits={liveActiveQuote?.digits}
+            mtf={selected ? mtf : null}
             signals={signals}
             loading={loadingAnalyze}
             theme={theme}
-            livePrice={analysis && analysis.symbol === symbol ? liveActiveQuote?.mid ?? null : null}
-            spreadPips={analysis && analysis.symbol === symbol ? liveActiveQuote?.spread_pips ?? undefined : undefined}
+            livePrice={liveActiveQuote?.mid}
+            spreadPips={liveActiveQuote?.spread_pips ?? undefined}
             balance={settings?.account_balance ?? 10000}
             riskPct={settings?.risk_pct ?? 1.0}
             onChangeRisk={handleChangeRisk}
@@ -587,13 +642,13 @@ export function App() {
                 symbol={symbol}
                 analysis={analysis}
                 analysisError={analysisError}
-                mtf={mtf}
+                mtf={selected ? mtf : null}
                 signals={signals}
                 timeframe={timeframe}
                 loading={loadingAnalyze}
                 theme={theme}
-                livePrice={analysis && analysis.symbol === symbol ? liveActiveQuote?.mid ?? null : null}
-                spreadPips={analysis && analysis.symbol === symbol ? liveActiveQuote?.spread_pips ?? undefined : undefined}
+                livePrice={liveActiveQuote?.mid}
+                spreadPips={liveActiveQuote?.spread_pips ?? undefined}
                 balance={settings?.account_balance ?? 10000}
                 riskPct={settings?.risk_pct ?? 1.0}
                 onChangeRisk={handleChangeRisk}
@@ -629,6 +684,7 @@ export function App() {
         <Suspense fallback={<div className="panel h-64 animate-pulse" aria-busy="true" />}>
           {view === 'BACKTEST' && (
             <BacktestView
+              key={symbol + timeframe}
               defaultSymbol={symbol}
               defaultTimeframe={timeframe}
               theme={theme}

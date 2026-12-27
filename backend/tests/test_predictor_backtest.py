@@ -98,3 +98,53 @@ def test_walk_forward_backtest_short_history_and_synthetic_flag() -> None:
         # Same-bar entry->SL/TP fill on entry bar (i+1) is allowed, never before entry
         assert t["entry_time"] <= t["exit_time"]
         assert t["cost_r"] is not None and t["cost_r"] > 0
+
+
+def test_calibration_purges_both_windows_and_fits_scaler_on_prefix():
+    from app.predictor import _calibration_window, _fit_ensemble
+
+    y = np.arange(300) % 3
+    x = np.arange(600).reshape(300, 2)
+    train, cal = _calibration_window(y, 9)
+    assert train[-1] + 9 < cal[0] and cal[-1] == len(y) - 1
+    scaler, rf, gb, calibrated = _fit_ensemble(x, y, calibrate=True, horizon=9)
+    assert calibrated and len(rf.calibrated_classifiers_) == len(gb.calibrated_classifiers_) == 1
+    np.testing.assert_array_equal(scaler.mean_, x[train].mean(axis=0))
+    for part in (train, cal):
+        missing = y.copy()
+        missing[part] %= 2
+        assert _calibration_window(missing, 9) is None
+    assert _calibration_window(y[:149], 5) is None
+
+
+def test_csv_cache_includes_values_horizon_and_unavailable():
+    from app.analysis import compute_indicators
+    from app.predictor import _train_or_get_model
+
+    def get(df, horizon=5):
+        return _train_or_get_model("EURUSD", "H1", "CSV", compute_indicators(df, "EURUSD"), horizon)
+
+    bars = _synth_bars(260)
+    model = get(bars)
+    assert model["model_ready"] and not model["calibrated"]
+    assert get(bars) is model
+    corrected = _synth_bars(260, seed=91)
+    assert get(corrected) is not model
+    flat = bars.assign(open=1., high=1., low=1., close=1.)
+    unavailable = get(flat)
+    assert not unavailable["model_ready"] and get(flat) is unavailable
+    assert get(flat, 6) is not unavailable
+    assert get(bars)["model_ready"]
+
+
+def test_three_digit_plan_and_non_overlapping_folds():
+    bars = _synth_bars(260, start_price=2100.003, vol=0.3, drift=0.2).round(3)
+    result = analyze_symbol("XAUUSD", "H1", bars, "MT5", digits=3)
+    assert result["trade_plan"]["entry"] == result["price"] == bars.close.iloc[-1]
+    assert result["price"] != round(result["price"], 2)
+    test = run_walk_forward_backtest("XAUUSD", "H1", bars, "MT5", digits=3, min_confidence=45)
+    trades = test["trades"][::-1]
+    assert test["digits"] == 3 and len(trades) > 4
+    assert all(a["exit_time"] < b["entry_time"] for a, b in zip(trades, trades[1:]))
+    if all(t["pnl_r"] >= 0 for t in trades):
+        assert test["metrics"]["profit_factor"] is None

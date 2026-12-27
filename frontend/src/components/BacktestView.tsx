@@ -84,8 +84,14 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const run = async (csvOverride?: boolean) => {
+    setResult(null);
+    if (!(rr >= 1 && rr <= 5) || Number(rr.toFixed(2)) !== rr ||
+        !Number.isInteger(minConf) || minConf < 45 || minConf > 90) {
+      setRunning(false);
+      onNotify('Use R:R 1–5 and an integer setup score of 45–90.');
+      return;
+    }
     setRunning(true);
-    if (reader) setResult(null);
     try {
       const data = reader
         ? await reader.run(rr, minConf)
@@ -99,13 +105,17 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
   };
 
   useEffect(() => {
-    if (!reader) run(false);
+    if (reader) return;
+    const timer = window.setTimeout(() => void run(false), 0);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setRunning(true);
+    setResult(null);
     try {
       const info = await api.uploadCSV(symbol, tf, file);
       setUseCsv(true);
@@ -114,18 +124,19 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
     } catch (err) {
       onNotify(`CSV error: ${(err as Error).message}`);
     } finally {
+      setRunning(false);
       if (fileRef.current) fileRef.current.value = '';
     }
   };
 
-  const d = symbol === 'XAUUSD' ? 2 : 5;
+  const d = result?.digits ?? (symbol === 'XAUUSD' ? 2 : 5);
   const m = result?.metrics;
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">Walk-forward backtest</h1>
+          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">{result && !result.folds ? 'Historical simulation' : 'Walk-forward backtest'}</h1>
           <p className="text-[11.5px] text-[var(--text-muted)]">
             Simulation only · Next-bar open entry, round-trip costs, conservative SL-first fills
           </p>
@@ -142,7 +153,11 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
             <select
               id="bt-pair"
               value={symbol}
-              onChange={(e) => (reader?.selectPair ?? setSymbol)(e.target.value as PairSymbol)}
+              disabled={running}
+              onChange={(e) => {
+                setResult(null);
+                (reader?.selectPair ?? setSymbol)(e.target.value as PairSymbol);
+              }}
               className="field-input font-medium"
             >
               {PAIRS.map((p) => (
@@ -159,7 +174,11 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
             <select
               id="bt-tf"
               value={tf}
-              onChange={(e) => (reader?.selectFrame ?? setTf)(e.target.value as Timeframe)}
+              disabled={running}
+              onChange={(e) => {
+                setResult(null);
+                (reader?.selectFrame ?? setTf)(e.target.value as Timeframe);
+              }}
               className="field-input font-medium"
             >
               {TFS.map((t) => (
@@ -180,9 +199,9 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
               min="1"
               max="5"
               value={rr}
-              disabled={!!reader && running}
+              disabled={running}
               onChange={(e) => {
-                if (reader) setResult(null);
+                setResult(null);
                 setRr(Number(e.target.value) || 2);
               }}
               className="field-input font-mono-num"
@@ -190,17 +209,17 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
           </div>
           <div>
             <label htmlFor="bt-conf" className="block text-[10.5px] text-[var(--text-muted)] mb-1">
-              Min confluence
+              Min setup score
             </label>
             <input
               id="bt-conf"
               type="number"
               min="45"
-              max="85"
+              max="90"
               value={minConf}
-              disabled={!!reader && running}
+              disabled={running}
               onChange={(e) => {
-                if (reader) setResult(null);
+                setResult(null);
                 setMinConf(Number(e.target.value) || 55);
               }}
               className="field-input font-mono-num"
@@ -212,7 +231,13 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
           {!reader && (
             <>
               <input ref={fileRef} type="file" accept=".csv,.txt" className="hidden" onChange={handleUpload} />
-              <button type="button" onClick={() => fileRef.current?.click()} className="btn-secondary min-h-[36px] flex-1 sm:flex-none">
+              {useCsv && (
+                <button type="button" disabled={running} className="btn-ghost" onClick={() => {
+                  setUseCsv(false);
+                  setResult(null);
+                }}>CSV · Reset</button>
+              )}
+              <button type="button" disabled={running} onClick={() => fileRef.current?.click()} className="btn-secondary min-h-[36px] flex-1 sm:flex-none">
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
                 Import CSV
               </button>
@@ -247,7 +272,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
         <section className="panel overflow-hidden">
           <div className="px-4 py-3 border-b border-[var(--border-subtle)] text-[13px] text-[var(--text-secondary)]">
             {m.total_trades === 0 ? (
-              'No setups met your filters on this history window. Try lowering minimum confluence.'
+              'No setups met your filters on this history window. No trades were simulated.'
             ) : (
               <>
                 Across <strong className="text-[var(--text-primary)]">{m.total_trades} simulated trades</strong>, this rule finished{' '}
@@ -264,7 +289,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
             {[
               { label: 'Trades', value: String(m.total_trades), tone: 'text-[var(--text-primary)]' },
               { label: 'Win rate', value: `${m.win_rate ?? 0}%`, tone: (m.win_rate ?? 0) >= 45 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
-              { label: 'Profit factor', value: (m.profit_factor ?? 0).toFixed(2), tone: (m.profit_factor ?? 0) >= 1.2 ? 'text-[var(--bull)]' : 'text-[var(--text-primary)]' },
+              { label: 'Profit factor', value: m.profit_factor?.toFixed(2) ?? '—', tone: (m.profit_factor ?? 0) >= 1.2 ? 'text-[var(--bull)]' : 'text-[var(--text-primary)]' },
               { label: 'Expectancy', value: `${(m.expected_r ?? 0) >= 0 ? '+' : ''}${m.expected_r ?? 0}R`, tone: (m.expected_r ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
               { label: 'Net return', value: `${(m.total_return_pct ?? 0) >= 0 ? '+' : ''}${m.total_return_pct ?? 0}%`, tone: (m.total_return_pct ?? 0) >= 0 ? 'text-[var(--bull)]' : 'text-[var(--bear)]' },
               { label: 'Max drawdown', value: `${m.max_drawdown_pct ?? 0}%`, tone: 'text-[var(--bear)]' },
@@ -290,7 +315,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
               <EquityChart points={result.equity_curve} theme={theme} />
             ) : (
               <div className="h-[220px] flex items-center justify-center text-[12px] text-[var(--text-muted)]">
-                No setups met minimum confluence ({minConf}).
+                No setups met minimum setup score ({minConf}).
               </div>
             )}
           </section>
@@ -338,7 +363,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
                         <span className="font-mono-num">{fi.importance.toFixed(1)}%</span>
                       </div>
                       <div className="h-1 rounded-[2px] bg-[var(--bg-elevated)] overflow-hidden">
-                        <div className="h-full bg-[var(--accent-line)]" style={{ width: `${Math.min(100, fi.importance * 4.5)}%` }} />
+                        <div className="h-full bg-[var(--accent-line)]" style={{ width: `${Math.min(100, fi.importance)}%` }} />
                       </div>
                     </div>
                   ))}
@@ -365,7 +390,7 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
       {result && result.trades.length > 0 && (
         <section className="panel p-4">
           <h2 className="text-[13px] font-semibold text-[var(--text-primary)] mb-3">
-            Simulated trades ({result.trades.length})
+            Simulated trades ({result.trades.length} of {m?.total_trades})
           </h2>
 
           <div className="sm:hidden space-y-2">
@@ -386,9 +411,10 @@ export function BacktestView({ defaultSymbol, defaultTimeframe, theme, onNotify,
                     </span>
                   </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2 text-[var(--text-secondary)]">
+                <div className="grid grid-cols-2 gap-2 text-[var(--text-secondary)]">
                   <div>In {fmtPrice(t.entry, d)}</div>
                   <div>SL {fmtPrice(t.sl, d)}</div>
+                  <div>TP {fmtPrice(t.tp, d)}</div>
                   <div>Out {fmtPrice(t.exit, d)}</div>
                 </div>
               </div>

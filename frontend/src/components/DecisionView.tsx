@@ -20,7 +20,7 @@ import type {
   SignalRecord,
   Timeframe,
 } from '../types';
-import { biasTone, calculatePositionSize, fmtPrice, fmtUtcTime } from '../api';
+import { biasTone, calculatePositionSize, fmtPrice, fmtUtcTime, savedDigits } from '../api';
 import {
   INSTRUMENT_META,
   buildPlainExplanation,
@@ -46,6 +46,8 @@ const PREVIEW_OVERLAYS: ChartOverlays = {
   volume: false,
 };
 
+const PREVIEW_WITHOUT_PLAN = { ...PREVIEW_OVERLAYS, signal: false };
+
 interface DecisionViewProps {
   symbol: PairSymbol;
   timeframe: Timeframe;
@@ -62,7 +64,7 @@ interface DecisionViewProps {
   riskPct: number;
   onChangeRisk: (balance: number, riskPct: number) => void;
   onSelectTimeframe: (tf: Timeframe) => void;
-  onRefresh: () => void;
+  onRefresh?: () => void;
   onOpenCharts: () => void;
   onOpenConnections: () => void;
   onSaveSignal?: () => Promise<void>;
@@ -147,7 +149,7 @@ export function DecisionView({
     }
   };
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!analysis || !plan) return;
     const sizeText = riskResult
       ? riskResult.allowed
@@ -155,7 +157,7 @@ export function DecisionView({
         : `Size refused: ${riskResult.reason}`
       : '';
     const text = [
-      `${meta.name} (${symbol}) · ${timeframe} · ${verdictLabel}`,
+      `${meta.name} (${symbol}) · ${timeframe} · ${verdictLabel} [${analysis.source}]`,
       `Entry: ${fmtPrice(plan.entry, d)}`,
       `Stop loss: ${fmtPrice(plan.sl, d)} (${plan.risk_pips} pips)`,
       `Take profit 1: ${fmtPrice(plan.tp1, d)} | Take profit 2: ${fmtPrice(plan.tp2, d)}`,
@@ -164,7 +166,12 @@ export function DecisionView({
     ]
       .filter(Boolean)
       .join('\n');
-    navigator.clipboard.writeText(text).catch(() => {});
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      onNotify('Clipboard unavailable.');
+      return;
+    }
     setCopied(true);
     onNotify('Setup copied.');
     setTimeout(() => setCopied(false), 1600);
@@ -172,8 +179,6 @@ export function DecisionView({
 
   const chartData = analysis ?? fallbackChart ?? null;
   const canShowJournal = Boolean(onSaveSignal && onUpdateSignalStatus && onDeleteSignal);
-  const nearestSup = analysis?.smc.nearest_support;
-  const nearestRes = analysis?.smc.nearest_resistance;
 
   return (
     <div className="space-y-4">
@@ -181,7 +186,6 @@ export function DecisionView({
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(360px,460px)_minmax(0,1fr)] gap-4 items-start">
         {/* PRIMARY DECISION SURFACE — crisp single container, zero nested cards */}
         <section
-          aria-live="polite"
           className="panel p-5 sm:p-6 flex flex-col gap-5"
         >
           {/* Context header: instrument, timeframe, market status */}
@@ -257,7 +261,7 @@ export function DecisionView({
                   <span className="text-[11.5px] text-[var(--text-muted)]">{method.label}</span>
                 </div>
 
-                <div className={`text-[36px] sm:text-[42px] font-semibold tracking-[-0.03em] leading-none ${verdictColor}`}>
+                <div aria-live="polite" className={`text-[36px] sm:text-[42px] font-semibold tracking-[-0.03em] leading-none ${verdictColor}`}>
                   {verdictLabel}
                 </div>
 
@@ -322,25 +326,7 @@ export function DecisionView({
                     </div>
                   )}
                 </div>
-              ) : (
-                /* Confident, clean NO TRADE state with watch levels when real S/R exists */
-                status.canTradeDecision && (nearestSup || nearestRes) ? (
-                  <div className="pt-4 border-t border-[var(--border-subtle)] flex items-center justify-between gap-4 text-[12px]">
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--text-muted)]">Floor to watch</div>
-                      <div className="font-mono-num font-medium text-[var(--text-primary)] mt-0.5">
-                        {nearestSup ? fmtPrice(nearestSup.price, d) : '—'}
-                      </div>
-                    </div>
-                    <div className="min-w-0 text-right">
-                      <div className="text-[11px] text-[var(--text-muted)]">Ceiling to watch</div>
-                      <div className="font-mono-num font-medium text-[var(--text-primary)] mt-0.5">
-                        {nearestRes ? fmtPrice(nearestRes.price, d) : '—'}
-                      </div>
-                    </div>
-                  </div>
-                ) : null
-              )}
+              ) : null}
 
               {/* Primary Action + quiet secondary actions */}
               <div className="pt-2 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
@@ -393,23 +379,24 @@ export function DecisionView({
                     </button>
                   )}
 
-                  <button
+                  {onRefresh && <button
                     type="button"
+                    disabled={loading}
                     onClick={onRefresh}
                     aria-label="Refresh decision"
                     className="btn-secondary min-h-[42px] w-[42px] p-0 shrink-0"
                   >
                     <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-                  </button>
+                  </button>}
                 </div>
               </div>
 
               <p className="text-[11px] text-[var(--text-muted)] leading-snug">
                 {status.kind === 'demo'
                   ? 'Demo mode uses simulated prices. Research only — no automatic trading.'
-                  : 'Research only — no orders are placed automatically.'}
+                  : analysis?.freshness?.instrument_note ?? 'Research only — no orders are placed automatically.'}
                 {analysis?.freshness?.last_candle_at
-                  ? ` Updated ${fmtUtcTime(analysis.freshness.last_candle_at)}.`
+                  ? ` Last bar opened ${fmtUtcTime(analysis.freshness.last_candle_at)}.`
                   : ''}
               </p>
             </>
@@ -435,7 +422,7 @@ export function DecisionView({
             <div className="h-[280px] sm:h-[360px] lg:h-[430px] w-full bg-[var(--bg-surface)]">
               <ProChart
                 analysis={chartData}
-                overlays={{ ...PREVIEW_OVERLAYS, signal: Boolean(plan) }}
+                overlays={plan ? PREVIEW_OVERLAYS : PREVIEW_WITHOUT_PLAN}
                 theme={theme}
                 livePrice={status.kind === 'demo' ? livePrice : null}
               />
@@ -465,7 +452,7 @@ export function DecisionView({
               <div className="text-[11.5px] text-[var(--text-muted)] truncate">
                 {analysis
                   ? `${method.label} · Key signals and model status`
-                  : 'See how decisions and probabilities are produced'}
+                  : 'See how decisions are produced'}
               </div>
             </div>
           </div>
@@ -571,6 +558,7 @@ export function DecisionView({
               </div>
               {method.isModelBased && analysis.prediction.probabilities ? (
                 <div className="space-y-2 text-[12px]">
+                  <p>{analysis.prediction.model.calibrated ? 'Calibrated estimates' : 'Uncalibrated model scores'} · {analysis.prediction.horizon_bars} bars</p>
                   <div className="flex justify-between font-mono-num">
                     <span className="text-[var(--bull)]">Up {analysis.prediction.probabilities.up.toFixed(0)}%</span>
                     <span className="text-[var(--text-muted)]">Flat {analysis.prediction.probabilities.flat.toFixed(0)}%</span>
@@ -633,7 +621,7 @@ export function DecisionView({
       >
         <div className="space-y-4">
           <p className="text-[12.5px] text-[var(--text-secondary)] leading-relaxed">
-            Sizes down to your broker volume step and includes spread, slippage, and commission. Refuses trades when the minimum lot exceeds your budget.
+            Rounds down to the configured volume step and includes spread, slippage, and commission. Refuses trades when the minimum lot exceeds your budget.
           </p>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -748,7 +736,7 @@ export function DecisionView({
           ) : (
             <div className="divide-y divide-[var(--border-subtle)]">
               {signals.slice(0, 15).map((s) => {
-                const sd = s.symbol === 'XAUUSD' ? 2 : 5;
+                const sd = savedDigits(s.symbol, s.entry, s.sl, s.tp2);
                 return (
                   <div key={s.id} className="py-3 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">

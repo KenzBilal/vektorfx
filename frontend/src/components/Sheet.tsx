@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 interface SheetProps {
@@ -11,6 +11,33 @@ interface SheetProps {
 
 /** Accessible bottom sheet on mobile, centered crisp dialog on desktop. */
 export function Sheet({ open, title, subtitle, onClose, children }: SheetProps) {
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open || !panel.current) return;
+    const dialog = panel.current;
+    const trigger = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    dialog.querySelector('button')?.focus();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const items = Array.from(dialog.querySelectorAll<HTMLElement>(
+        'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]'
+      )).filter(item => item.getClientRects().length);
+      const edge = event.shiftKey ? items[0] : items.at(-1);
+      if (document.activeElement === edge || !dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? items.at(-1) : items[0])?.focus();
+      }
+    };
+    window.addEventListener('keydown', trap);
+    return () => {
+      document.body.style.overflow = overflow;
+      window.removeEventListener('keydown', trap);
+      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
+    };
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -30,6 +57,7 @@ export function Sheet({ open, title, subtitle, onClose, children }: SheetProps) 
       }}
     >
       <div
+        ref={panel}
         role="dialog"
         aria-modal="true"
         aria-label={title}

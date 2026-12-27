@@ -113,7 +113,7 @@ export function OverviewView({
           </thead>
           <tbody>
             {overview.cards.map((card) => {
-              const q = liveQuotes[card.symbol] ?? card.quote;
+              const q = liveQuotes[card.symbol]?.source === card.source ? liveQuotes[card.symbol] : card.quote;
               const tone = biasTone(card.bias);
               const upDay = q.change_pct >= 0;
               const spkColor = card.bias.includes('BUY')
@@ -129,14 +129,14 @@ export function OverviewView({
                   className="border-b border-[var(--border-subtle)] last:border-0 hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
                 >
                   <td className="py-3 px-4">
-                    <div className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                    <button type="button" className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
                       {card.symbol}
                       <ArrowUpRight className="w-3.5 h-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-                    </div>
+                    </button>
                     <div className="text-[10.5px] text-[var(--text-muted)]">{card.category}</div>
                   </td>
                   <td className="py-3 px-3 text-right font-mono-num font-medium">
-                    {fmtPrice(q.mid, card.digits)}
+                    {fmtPrice(q.mid, q.digits ?? card.digits)}
                   </td>
                   <td
                     className={`py-3 px-3 text-right font-mono-num ${
@@ -173,9 +173,11 @@ export function OverviewView({
                   <td className="py-3 px-4 text-right">
                     {card.unavailable ? (
                       <StatusBadge label="Unavailable" tone="bear" />
-                    ) : card.freshness?.is_stale ? (
+                    ) : card.source === 'DEMO' ? (
+                      <StatusBadge label="Demo" tone="warn" />
+                    ) : q.is_stale || card.freshness?.is_stale ? (
                       <StatusBadge label="Stale" tone="bear" />
-                    ) : card.freshness?.market_closed ? (
+                    ) : q.market_closed || card.freshness?.market_closed ? (
                       <StatusBadge label="Closed" tone="neutral" />
                     ) : (
                       <StatusBadge label={overview.is_synthetic ? 'Demo' : card.source} tone={overview.is_synthetic ? 'warn' : 'neutral'} />
@@ -191,7 +193,7 @@ export function OverviewView({
       {/* Mobile compact watchlist rows (< md) */}
       <section className="md:hidden panel divide-y divide-[var(--border-subtle)] overflow-hidden">
         {overview.cards.map((card) => {
-          const q = liveQuotes[card.symbol] ?? card.quote;
+          const q = liveQuotes[card.symbol]?.source === card.source ? liveQuotes[card.symbol] : card.quote;
           const tone = biasTone(card.bias);
           const upDay = q.change_pct >= 0;
           return (
@@ -206,6 +208,10 @@ export function OverviewView({
                   <span className="text-[13px] font-semibold text-[var(--text-primary)]">{card.symbol}</span>
                   {card.unavailable ? (
                     <StatusBadge label="Unavailable" tone="bear" />
+                  ) : card.source !== 'DEMO' && (q.market_closed || card.freshness?.market_closed) ? (
+                    <StatusBadge label="Closed" tone="neutral" />
+                  ) : q.is_stale || card.freshness?.is_stale ? (
+                    <StatusBadge label="Stale" tone="warn" />
                   ) : (
                     <span className={`text-[11px] font-medium ${tone.text}`}>{card.bias}</span>
                   )}
@@ -216,7 +222,7 @@ export function OverviewView({
               </div>
               <div className="text-right shrink-0 font-mono-num">
                 <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  {fmtPrice(q.mid, card.digits)}
+                  {fmtPrice(q.mid, q.digits ?? card.digits)}
                 </div>
                 <div className={`text-[11px] ${upDay ? 'text-[var(--bull)]' : 'text-[var(--bear)]'}`}>
                   {upDay ? '+' : ''}

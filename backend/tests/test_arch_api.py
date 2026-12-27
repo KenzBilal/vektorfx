@@ -117,3 +117,24 @@ def test_shared_role_tokens_and_dev_bypasses(client, monkeypatch):
     monkeypatch.setenv("VEKTORFX_DEV_INSECURE", "1")
     assert client.get("/api/settings", headers=READ).status_code == 403
     assert client.post(URL, json=TICK, headers=READ).status_code == 403
+
+
+def test_shared_credentials_fail_closed_for_reads_and_stream(client, monkeypatch):
+    for var in ("VEKTORFX_ADMIN_TOKEN", "VEKTORFX_BRIDGE_KEY"):
+        with monkeypatch.context() as env:
+            env.setenv(var, "fixture-read")
+            assert client.get("/api/pairs", headers=READ).status_code == 403
+            with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/stream", headers=READ):
+                pass
+
+
+def test_three_digit_tick_and_closed_bar(client):
+    now = int(time.time())
+    assert client.post(URL, headers=KEY, json=dict(TICK, time=now, digits=3)).status_code == 200
+    assert client.post(URL, headers=KEY, json=dict(TICK, time=now, digits=9)).status_code == 422
+    series = dict(symbol="XAUUSD", broker_symbol="GOLD#", timeframe="H1",
+                  bars=[dict(BAR, time=now-3600)])
+    assert client.post(URL, headers=KEY, json=series).status_code == 200
+    res = client.get("/api/analyze/XAUUSD", headers=READ).json()
+    assert res["digits"] == 3 and res["price"] == 2100.111
+    assert res["quote"]["mid"] == round((TICK["bid"] + TICK["ask"]) / 2, 3)

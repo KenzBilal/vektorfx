@@ -41,17 +41,47 @@ export function deriveMarketStatus(params: {
       canTradeDecision: false,
     };
   }
+  if (source === 'CSV') {
+    return {
+      kind: 'csv',
+      label: 'Uploaded CSV',
+      shortLabel: 'CSV',
+      tone: 'neutral',
+      detail: 'Analysis is based on your imported historical file, not live quotes.',
+      canTradeDecision: false,
+    };
+  }
+  if (source === 'MARKET') {
+    return {
+      kind: 'delayed',
+      label: 'Delayed feed',
+      shortLabel: 'Delayed',
+      tone: 'neutral',
+      detail: 'Public third-party quotes may lag broker prices.',
+      canTradeDecision: false,
+    };
+  }
+  if (source === 'DEMO') {
+    return {
+      kind: 'demo',
+      label: 'Demo data',
+      shortLabel: 'Demo',
+      tone: 'warn',
+      detail: 'Simulated prices for exploring the app — not live broker data.',
+      canTradeDecision: true,
+    };
+  }
   if (marketClosed) {
     return {
       kind: 'closed',
       label: 'Market closed',
       shortLabel: 'Closed',
       tone: 'neutral',
-      detail: 'This market is currently closed. Levels reflect the last completed session.',
+      detail: 'This market is currently closed. Wait for a fresh session.',
       canTradeDecision: false,
     };
   }
-  if (source === 'MT5' && (isStale || !isLive)) {
+  if (source === 'MT5' && (isStale || !isLive || isSynthetic)) {
     return {
       kind: 'stale',
       label: 'Stale data',
@@ -77,37 +107,7 @@ export function deriveMarketStatus(params: {
       label: 'Live MT5',
       shortLabel: 'Live',
       tone: 'bull',
-      detail: 'Streaming verified read-only quotes and closed candles from MetaTrader 5.',
-      canTradeDecision: true,
-    };
-  }
-  if (source === 'CSV') {
-    return {
-      kind: 'csv',
-      label: 'Uploaded CSV',
-      shortLabel: 'CSV',
-      tone: 'neutral',
-      detail: 'Analysis is based on your imported historical file, not live quotes.',
-      canTradeDecision: true,
-    };
-  }
-  if (source === 'MARKET') {
-    return {
-      kind: 'delayed',
-      label: 'Delayed feed',
-      shortLabel: 'Delayed',
-      tone: 'neutral',
-      detail: 'Public third-party quotes may lag broker prices.',
-      canTradeDecision: true,
-    };
-  }
-  if (source === 'DEMO' || isSynthetic) {
-    return {
-      kind: 'demo',
-      label: 'Demo data',
-      shortLabel: 'Demo',
-      tone: 'warn',
-      detail: 'Simulated prices for exploring the app — not live broker data.',
+      detail: 'Streaming quotes and closed candles from MetaTrader 5.',
       canTradeDecision: true,
     };
   }
@@ -126,10 +126,27 @@ export function getDecisionVerdict(
   status: MarketStatusMeta
 ): DecisionVerdict {
   if (!analysis || !status.canTradeDecision) return 'NO_TRADE';
-  if (!analysis.trade_plan) return 'NO_TRADE';
-  if (analysis.prediction.side === 'BUY') return 'BUY';
-  if (analysis.prediction.side === 'SELL') return 'SELL';
-  return 'NO_TRADE';
+  if (status.kind === 'live' && (analysis.source !== 'MT5' || analysis.is_synthetic)) return 'NO_TRADE';
+  if (status.kind === 'demo' && analysis.source !== 'DEMO') return 'NO_TRADE';
+  const p = analysis.trade_plan;
+  const { side, bias } = analysis.prediction;
+  if (!p || !side || p.side !== side || (bias !== side && bias !== `STRONG ${side}`) ||
+      p.entry !== analysis.price || p.entry_zone?.length !== 2) return 'NO_TRADE';
+  const [low, high] = p.entry_zone;
+  const levels = [p.sl, low, p.entry, high, p.tp1, p.tp2, p.tp3, p.risk_pips, p.rr_tp2];
+  if (!levels.every(v => Number.isFinite(v) && v > 0) || low > p.entry || high < p.entry) return 'NO_TRADE';
+  const valid = side === 'BUY'
+    ? p.sl < low && high < p.tp1 && p.tp1 < p.tp2 && p.tp2 < p.tp3
+    : p.sl > high && low > p.tp1 && p.tp1 > p.tp2 && p.tp2 > p.tp3;
+  return valid ? side : 'NO_TRADE';
+}
+
+// A current quote can invalidate the last closed candle's plan between revisions.
+export function hasCurrentPlan(analysis: AnalysisResponse | null, status: MarketStatusMeta, price?: number | null) {
+  const p = analysis?.trade_plan;
+  if (!analysis || !p || getDecisionVerdict(analysis, status) === 'NO_TRADE') return false;
+  const current = price ?? (status.kind === 'demo' ? analysis.price : NaN);
+  return current > Math.min(p.sl, p.tp1) && current < Math.max(p.sl, p.tp1);
 }
 
 export function getVerdictLabel(verdict: DecisionVerdict): string {
@@ -147,7 +164,7 @@ export function getSetupLifecycle(
   if (status.kind === 'closed') return 'Market closed';
   if (status.kind === 'stale') return 'Outdated snapshot';
   if (!analysis || verdict === 'NO_TRADE') return 'Waiting for a clear setup';
-  return 'Potential setup';
+  return status.kind === 'demo' ? 'Simulated setup' : 'Potential setup';
 }
 
 function tfHuman(tf: string): string {
@@ -188,7 +205,10 @@ export function buildPlainExplanation(
 
   const trend = analysis.smc.structure_trend;
   const rsi = analysis.indicators.rsi;
-  const modelReady = analysis.prediction.model.ready && analysis.prediction.probabilities !== null;
+  if (!status.canTradeDecision) return status.detail;
+  if (verdict === 'NO_TRADE' && analysis.prediction.side) {
+    return 'There is no valid setup at the current price. Wait for a fresh signal.';
+  }
 
   if (verdict === 'BUY') {
     const momNote =
@@ -196,9 +216,8 @@ export function buildPlainExplanation(
         ? 'though momentum looks stretched after a fast move.'
         : trend === 'BULLISH'
         ? 'with buyers leading the recent structure.'
-        : 'as upward momentum starts to build.';
-    const srcNote = modelReady ? ' Both trend rules and the trained model lean higher.' : '';
-    return `${name} shows a potential buy setup on the ${tf} chart, ${momNote}${srcNote}`;
+        : 'based on the combined signal score.';
+    return `${name} shows a potential buy setup on the ${tf} chart, ${momNote}`;
   }
 
   if (verdict === 'SELL') {
@@ -207,9 +226,8 @@ export function buildPlainExplanation(
         ? 'though selling looks stretched after a sharp drop.'
         : trend === 'BEARISH'
         ? 'with sellers leading the recent structure.'
-        : 'as downward pressure starts to build.';
-    const srcNote = modelReady ? ' Both trend rules and the trained model lean lower.' : '';
-    return `${name} shows a potential sell setup on the ${tf} chart, ${momNote}${srcNote}`;
+        : 'based on the combined signal score.';
+    return `${name} shows a potential sell setup on the ${tf} chart, ${momNote}`;
   }
 
   if (rsi >= 72) {

@@ -161,10 +161,14 @@ export async function readAnalysis(session: Connection, data: Snapshot) {
   const result = await project<AnalysisResponse>(session, data, `analyze/${data.symbol}/${data.timeframe}`, 80);
   const rows = data.history.bars;
   const { prediction, smc, indicators, forecast_path: forecast } = result;
+  const scores = prediction?.probabilities;
+  const values = scores && [scores.up, scores.flat, scores.down];
   if (!prediction?.model || !Array.isArray(prediction.thesis) || !Array.isArray(prediction.pillars) ||
-      !Number.isFinite(prediction.confidence) || !Array.isArray(forecast) ||
+      typeof prediction.model.ready !== 'boolean' || !Number.isFinite(prediction.confidence) ||
+      prediction.confidence < 0 || prediction.confidence > 100 || !Array.isArray(forecast) ||
       (prediction.model.ready
-        ? !prediction.probabilities || forecast.length < 2
+        ? !values || values.some(v => !Number.isFinite(v) || v < 0 || v > 100) ||
+          Math.abs(values.reduce((sum, v) => sum + v, 0) - 100) > 0.2 || forecast.length < 2
         : prediction.probabilities !== null || forecast.length !== 0) ||
       !smc?.pivots || !smc.structure_trend || ![smc.sr_zones, smc.fvgs, smc.order_blocks, smc.patterns,
         smc.structure_events].every(Array.isArray) || !Number.isFinite(indicators?.rsi) || !(result.pip_size > 0) ||
@@ -185,7 +189,8 @@ export async function readBacktest(session: Connection, data: Snapshot, rr: numb
   const path = `backtest/${data.symbol}/${data.timeframe}/${rr}/${confidence}`;
   const result = await project<BacktestResponse>(session, data, path, 200);
   if (result.error) throw new Error(result.error);
-  if (result.rr_target !== rr || result.min_confidence !== confidence ||
+  if ((result.digits != null && result.digits !== data.quotes[data.symbol]?.digits) ||
+      result.rr_target !== rr || result.min_confidence !== confidence ||
       !Number.isInteger(result.metrics?.total_trades) || !Array.isArray(result.equity_curve) ||
       !Array.isArray(result.trades) || !Array.isArray(result.feature_importance)) {
     throw new Error('Invalid MT5 backtest.');

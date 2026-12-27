@@ -143,9 +143,10 @@ def _compute_daily_pivots(df: pd.DataFrame, digits: int) -> Optional[Dict[str, f
     }
 
 
-def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
+def detect_smc_structure(df: pd.DataFrame, symbol: str, digits: Optional[int] = None) -> Dict[str, Any]:
     """Detects fractal swings, confirmed BOS/CHoCH, FVGs, Order Blocks, S/R zones, and patterns."""
     spec = PAIR_SPECS[symbol]
+    digits = spec.digits if digits is None else digits
     n = len(df)
     if n == 0:
         return {
@@ -178,9 +179,9 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
         h_win = highs[i - w : i + w + 1]
         l_win = lows[i - w : i + w + 1]
         if highs[i] == np.max(h_win) and np.max(h_win) > np.min(h_win):
-            swing_highs.append({"index": i, "time": int(times[i]), "price": round(float(highs[i]), spec.digits)})
+            swing_highs.append({"index": i, "time": int(times[i]), "price": round(float(highs[i]), digits)})
         if lows[i] == np.min(l_win) and np.max(l_win) > np.min(l_win):
-            swing_lows.append({"index": i, "time": int(times[i]), "price": round(float(lows[i]), spec.digits)})
+            swing_lows.append({"index": i, "time": int(times[i]), "price": round(float(lows[i]), digits)})
 
     # 2. Structure events (BOS / CHoCH) respecting w-bar confirmation lag (no lookahead)
     structure_events: List[Dict[str, Any]] = []
@@ -249,9 +250,9 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
                     fvgs.append(
                         {
                             "type": "BULLISH_FVG",
-                            "top": round(top, spec.digits),
-                            "bottom": round(bottom, spec.digits),
-                            "mid": round((top + bottom) / 2.0, spec.digits),
+                            "top": round(top, digits),
+                            "bottom": round(bottom, digits),
+                            "mid": round((top + bottom) / 2.0, digits),
                             "time": int(times[i - 1]),
                             "size_pips": round((top - bottom) / spec.pip_size, 1),
                         }
@@ -264,9 +265,9 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
                     fvgs.append(
                         {
                             "type": "BEARISH_FVG",
-                            "top": round(top, spec.digits),
-                            "bottom": round(bottom, spec.digits),
-                            "mid": round((top + bottom) / 2.0, spec.digits),
+                            "top": round(top, digits),
+                            "bottom": round(bottom, digits),
+                            "mid": round((top + bottom) / 2.0, digits),
                             "time": int(times[i - 1]),
                             "size_pips": round((top - bottom) / spec.pip_size, 1),
                         }
@@ -286,8 +287,8 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
                         order_blocks.append(
                             {
                                 "type": "BULLISH_OB",
-                                "top": round(top, spec.digits),
-                                "bottom": round(bottom, spec.digits),
+                                "top": round(top, digits),
+                                "bottom": round(bottom, digits),
                                 "time": int(times[i]),
                                 "strength": round(min(100, (abs(move) / max(eff_atr, 1e-9)) * 45), 0),
                             }
@@ -299,8 +300,8 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
                         order_blocks.append(
                             {
                                 "type": "BEARISH_OB",
-                                "top": round(top, spec.digits),
-                                "bottom": round(bottom, spec.digits),
+                                "top": round(top, digits),
+                                "bottom": round(bottom, digits),
                                 "time": int(times[i]),
                                 "strength": round(min(100, (abs(move) / max(eff_atr, 1e-9)) * 45), 0),
                             }
@@ -324,7 +325,7 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
         dist_pips = round((mean_p - last_close) / spec.pip_size, 1)
         sr_zones.append(
             {
-                "price": round(mean_p, spec.digits),
+                "price": round(mean_p, digits),
                 "role": role,
                 "touches": len(cl),
                 "strength": min(100, len(cl) * 28 + 20),
@@ -358,7 +359,7 @@ def detect_smc_structure(df: pd.DataFrame, symbol: str) -> Dict[str, Any]:
                 patterns.append({"name": "Inside Bar Compression", "bias": "NEUTRAL"})
 
     # 7. True UTC Daily Pivot Points (None if <2 UTC calendar days present)
-    pivots = _compute_daily_pivots(df, spec.digits) or {}
+    pivots = _compute_daily_pivots(df, digits) or {}
 
     return {
         "structure_trend": trend_dir,

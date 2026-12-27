@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calculatePositionSize } from '../api';
+import { calculatePositionSize, savedDigits } from '../api';
 import { GLOBAL_SESSIONS, getSessionUtcWindow, isFxWeekend, isSessionActive } from '../sessionClockUtils';
 import { localEngine } from '../localEngine';
 
@@ -116,4 +116,10 @@ describe('localEngine prediction integrity and CSV strictness', () => {
     expect(analysis.is_synthetic).toBe(false);
     expect(analysis.indicators.rsi).toBeGreaterThanOrEqual(99.9);
   });
+});
+
+it('preserves saved broker levels without adding spurious zeroes', () => {
+  expect(savedDigits('XAUUSD', 2100, 2100.01, 2100.123)).toBe(3);
+  expect(savedDigits('XAUUSD', 2100)).toBe(2);
+  expect(savedDigits('EURUSD', 1.12)).toBe(5);
 });

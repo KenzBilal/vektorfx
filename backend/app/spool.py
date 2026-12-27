@@ -140,7 +140,7 @@ class SpoolReader:
     def ingest(self, doc, quotes, histories, now):
         offset = doc["offset"] * 60
         for sym, q in quotes.items():
-            meta = dict(broker_symbol=q["alias"], server_utc_offset_sec=offset)
+            meta = dict(broker_symbol=q["alias"], digits=q["digits"], server_utc_offset_sec=offset)
             # The wire timestamp is broker milliseconds. The hub subtracts the offset once.
             self.hub.ingest_mt5_tick(dict(meta, symbol=sym, time=doc["pairs"][sym][2] // 1000,
                                           bid=q["bid"], ask=q["ask"], session=q["session"],

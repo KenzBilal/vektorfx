@@ -83,3 +83,16 @@ describe('MT5 read-only reader', () => {
     await expect(api.analyze('XAUUSD', 'H1')).rejects.toThrow('offline');
   });
 });
+
+it('never substitutes an admin secret for a market read and keeps CSV private', async () => {
+  vi.stubGlobal('localStorage', { getItem: () => origin });
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => key.includes('admin') ? 'admin-fixture' : null });
+  const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({})));
+  vi.stubGlobal('fetch', fetch);
+  await api.analyze('XAUUSD', 'H1');
+  await api.analyze('XAUUSD', 'H1', true);
+  await api.getSettings();
+  expect(fetch.mock.calls[0][1].headers.Authorization).toBeUndefined();
+  expect(fetch.mock.calls[1][1].headers.Authorization).toBe('Bearer admin-fixture');
+  expect(fetch.mock.calls[2][1].headers.Authorization).toBe('Bearer admin-fixture');
+});

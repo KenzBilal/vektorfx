@@ -18,7 +18,7 @@ interface AlertModalProps {
 
 export function AlertModal({ symbol, currentPrice, digits, onClose, onSubmit }: AlertModalProps) {
   const [condition, setCondition] = useState<'PRICE_ABOVE' | 'PRICE_BELOW'>('PRICE_ABOVE');
-  const step = digits === 2 ? 2.5 : 0.0015;
+  const step = symbol === 'XAUUSD' ? 2.5 : 0.0015;
   const [target, setTarget] = useState((currentPrice + step).toFixed(digits));
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);

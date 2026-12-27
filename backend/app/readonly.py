@@ -2,11 +2,15 @@
 
 import argparse
 import asyncio
+import json
+import os
 import re
 import secrets
+import stat
+import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 import pandas as pd
@@ -19,6 +23,7 @@ from .market_data import MarketDataHub
 from .predictor import MIN_BACKTEST_BARS, analyze_symbol, run_walk_forward_backtest
 from .spool import PAIRS, PERIOD, SpoolReader
 
+SESSION_SECONDS = 8 * 3600
 LOCAL = "http://127.0.0.1:5173"
 VERCEL = r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app"
 SERIES = rf"(?:{'|'.join(PAIRS)})/(?:{'|'.join(PERIOD)})"
@@ -45,12 +50,16 @@ def usable(snapshot, minimum):
     )
 
 
-def create_app(root: Path, origin: str, token: str | None = None):
+def create_app(root: Path, origin: str, token: str | None = None, *, headless: bool = False):
     remote = origin != LOCAL
     if (remote and not re.fullmatch(VERCEL, origin)) or not (token and re.fullmatch(r"[\w-]{43}", token, re.ASCII)):
         raise ValueError("Expected one exact HTTPS Vercel origin and a session token")
-    expires = time.monotonic() + 8 * 3600
+    expires = time.monotonic() + SESSION_SECONDS
+    expires_at = int(time.time()) + SESSION_SECONDS
     workers = threading.BoundedSemaphore(2)
+
+    def expired():
+        return time.monotonic() >= expires or time.time() >= expires_at
 
     @asynccontextmanager
     async def lifespan(app):
@@ -61,7 +70,11 @@ def create_app(root: Path, origin: str, token: str | None = None):
         app.state.reader = reader
         task = asyncio.create_task(reader.run())
         try:
-            yield
+            # Remove the file on ASGI shutdown, before Uvicorn re-raises SIGTERM.
+            publication = (session_file(Path("/run/user") / str(os.getuid()), origin, token, expires_at)
+                           if headless else nullcontext())
+            with publication:
+                yield
         finally:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -93,7 +106,7 @@ def create_app(root: Path, origin: str, token: str | None = None):
         if request.method != "GET":
             return Response(status_code=405, headers=cors)
         auth = headers.getlist("authorization")
-        if (time.monotonic() >= expires or len(auth) != 1
+        if (expired() or len(auth) != 1
                 or not secrets.compare_digest(auth[0].encode(), f"Bearer {token}".encode())):
             return Response(status_code=401, headers=cors)
         result = await call_next(request)
@@ -120,18 +133,19 @@ def create_app(root: Path, origin: str, token: str | None = None):
         try:
             # Use exactly the validated export, never the hub's longer persisted tail.
             history = snapshot["history"]
+            digits = snapshot["quotes"][symbol]["digits"]
             df = pd.DataFrame(history["bars"])
             if rr is None:
-                result = analyze_symbol(symbol, frame, df, "MT5", include_bars=True)
+                result = analyze_symbol(symbol, frame, df, "MT5", include_bars=True, digits=digits)
             else:
                 result = run_walk_forward_backtest(symbol, frame, df, "MT5",
-                                                   rr_target=rr, min_confidence=confidence)
+                                                   rr_target=rr, min_confidence=confidence, digits=digits)
         finally:
             workers.release()
 
         # Fitting can outlast a refresh, session, disconnect or bar rollover.
         current = app.state.reader.snapshots.get(key)
-        if time.monotonic() >= expires:
+        if expired():
             return Response(status_code=401)
         if not usable(current, minimum) or current["history"]["revision"] != history["revision"]:
             return Response(status_code=503)
@@ -142,8 +156,7 @@ def create_app(root: Path, origin: str, token: str | None = None):
                 or freshness["broker_symbol"] != quote["alias"]):
             return Response(status_code=503)
         if rr is None:
-            # Keep the broker's chart precision even when the model uses fewer digits.
-            result["digits"] = quote["digits"]
+            # Preserve the original OHLCV values for exact chart matching.
             result["price"] = history["bars"][-1]["close"]
             for enriched, raw in zip(result["bars"], history["bars"], strict=True):
                 enriched.update(raw)
@@ -163,18 +176,49 @@ def create_app(root: Path, origin: str, token: str | None = None):
     return app
 
 
+@contextmanager
+def session_file(runtime: Path, origin: str, token: str, expires_at: int):
+    # The CLI fixes runtime to the caller's private login directory. Never
+    # follow a symlink or replace an existing reader's session.
+    directory = runtime / "vektorfx"
+    for path in (runtime, directory):
+        if path == directory:
+            path.mkdir(mode=0o700, exist_ok=True)
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise PermissionError("Reader session requires private runtime directories")
+
+    target = directory / "session.json"
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory) as tmp:
+        os.fchmod(tmp.fileno(), 0o600)
+        json.dump(dict(origin=origin, token=token, expires_at=expires_at), tmp)
+        tmp.flush()
+        identity = os.fstat(tmp.fileno())
+        os.link(tmp.name, target)
+    try:
+        yield
+    finally:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(identity, target.lstat()):
+                target.unlink()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("spool", type=Path)
     parser.add_argument("--vercel-origin")
+    parser.add_argument("--session-file", action="store_true",
+                        help="Use /run/user/<UID>/vektorfx/session.json instead of the controlling terminal")
     args = parser.parse_args()
     origin = args.vercel_origin
     if origin == LOCAL:
         parser.error("Remote mode requires an exact Vercel origin")
     token = secrets.token_urlsafe(32)
-    app = create_app(args.spool, LOCAL if origin is None else origin, token)
-    with open("/dev/tty", "w") as tty:
-        print("Read-only session token (8h maximum):", token, file=tty)
+    app = create_app(args.spool, LOCAL if origin is None else origin, token, headless=args.session_file)
+    if not args.session_file:
+        with open("/dev/tty", "w") as tty:
+            print("Read-only session token (8h maximum):", token, file=tty)
     uvicorn.run(app, host="127.0.0.1", port=8767,
                 proxy_headers=False, access_log=False, ws="none")
 

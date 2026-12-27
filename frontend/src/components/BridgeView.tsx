@@ -9,6 +9,8 @@ import {
   getBridgeDownloadUrl,
   getReadToken,
   hasLiveBackend,
+  isStandaloneMode,
+  savedDigits,
   setAdminToken,
   setBackendUrl,
   setReadToken,
@@ -34,7 +36,7 @@ export function BridgeView({
   onDeleteAlert,
   onNotify,
 }: BridgeViewProps) {
-  const [webhookUrl, setWebhookUrl] = useState(settings?.webhook_url ?? '');
+  const [webhookUrl, setWebhookUrl] = useState('');
   const [readTokInput, setReadTokInput] = useState(getReadToken());
   const [adminTokInput, setAdminTokInput] = useState(getAdminToken());
   const [apiBaseInput, setApiBaseInput] = useState(getBackendUrl());
@@ -47,6 +49,10 @@ export function BridgeView({
   const pyCmd = `python mt5_windows_connector.py --url ${backendTarget}`;
 
   const handleSaveBackendUrl = () => {
+    if (readTokInput.trim() && readTokInput.trim() === adminTokInput.trim()) {
+      onNotify('Use distinct read and admin tokens.');
+      return;
+    }
     try {
       setBackendUrl(apiBaseInput);
     } catch {
@@ -75,23 +81,33 @@ export function BridgeView({
       onNotify('Connect a backend or open the Arch MT5 reader first.');
       return;
     }
-    await onUpdateSettings({ data_mode: mode });
-    onRefreshStatus();
-    onNotify(`Data mode switched to ${mode}.`);
+    try {
+      await onUpdateSettings({ data_mode: mode });
+      onRefreshStatus();
+      onNotify(`Data mode switched to ${mode}.`);
+    } catch {
+      onNotify('Could not switch data mode. Check admin access and provider availability.');
+    }
   };
 
   const handleSaveWebhook = async () => {
-    await onUpdateSettings({
-      webhook_url: webhookUrl,
-      webhook_enabled: Boolean(webhookUrl.trim()),
-    });
-    onNotify('Webhook settings saved.');
+    if (!webhookUrl.trim()) return;
+    try {
+      if (!(await hasLiveBackend())) throw new Error('Connect an authenticated backend first.');
+      await onUpdateSettings({ webhook_url: webhookUrl.trim(), webhook_enabled: true });
+      setWebhookUrl('');
+      onNotify('Webhook settings saved.');
+    } catch {
+      onNotify('Could not save webhook. Check your connection and URL.');
+    }
   };
 
   const handleTestHook = async () => {
     setTestingHook(true);
     try {
-      await onUpdateSettings({ webhook_url: webhookUrl, webhook_enabled: true });
+      if (!webhookUrl.trim() || !(await hasLiveBackend())) throw new Error('Connect a backend and enter a URL.');
+      await onUpdateSettings({ webhook_url: webhookUrl.trim(), webhook_enabled: true });
+      setWebhookUrl('');
       await api.testWebhook();
       onNotify('Webhook test delivered.');
     } catch (e) {
@@ -109,8 +125,8 @@ export function BridgeView({
           <p className="text-[12px] text-[var(--text-muted)]">
             {status?.connected
               ? 'Your MetaTrader 5 bridge is connected in read-only mode.'
-              : getBackendUrl()
-              ? 'Backend configured — waiting for live MT5 quotes.'
+              : !isStandaloneMode()
+              ? 'Waiting for fresh MT5 quotes.'
               : 'Currently showing demo data. Connect MT5 below for live prices.'}
           </p>
         </div>
@@ -141,8 +157,8 @@ export function BridgeView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">Backend API</h2>
             <StatusBadge
-              label={getBackendUrl() ? 'Custom backend' : 'Standalone demo'}
-              tone={getBackendUrl() ? 'neutral' : 'warn'}
+              label={isStandaloneMode() ? 'Standalone demo' : getBackendUrl() ? 'Custom backend' : 'Backend API'}
+              tone={isStandaloneMode() ? 'warn' : 'neutral'}
             />
           </div>
           <p className="text-[11.5px] text-[var(--text-muted)] leading-relaxed">
@@ -343,14 +359,14 @@ export function BridgeView({
               {/* Mobile cards */}
               <div className="sm:hidden space-y-2">
                 {Object.entries(status.pairs).map(([sym, info]) => {
-                  const d = sym === 'XAUUSD' ? 2 : 5;
+                  const d = info.digits ?? (sym === 'XAUUSD' ? 2 : 5);
                   return (
                     <div key={sym} className="p-3 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-1 text-[11px] font-mono-num">
                       <div className="flex items-center justify-between font-sans">
                         <span className="font-semibold text-[var(--text-primary)]">
                           {sym} · {info.broker_symbol ?? '—'}
                         </span>
-                        {info.is_stale ? <StatusBadge label="Stale" tone="bear" /> : null}
+                        {info.market_closed ? <StatusBadge label="Closed" /> : info.is_stale ? <StatusBadge label="Stale" tone="bear" /> : null}
                       </div>
                       <div className="flex justify-between text-[var(--text-secondary)]">
                         <span>Bid {fmtPrice(info.last_bid, d)}</span>
@@ -376,12 +392,12 @@ export function BridgeView({
                   </thead>
                   <tbody>
                     {Object.entries(status.pairs).map(([sym, info]) => {
-                      const d = sym === 'XAUUSD' ? 2 : 5;
+                      const d = info.digits ?? (sym === 'XAUUSD' ? 2 : 5);
                       return (
                         <tr key={sym} className="border-b border-[var(--border-subtle)] last:border-0">
                           <td className="py-2 pr-3 font-sans font-medium">
                             {sym} <span className="text-[var(--text-muted)]">· {info.broker_symbol ?? '—'}</span>{' '}
-                            {info.is_stale ? <StatusBadge label="Stale" tone="bear" className="ml-1" /> : null}
+                            {info.market_closed ? <StatusBadge label="Closed" /> : info.is_stale ? <StatusBadge label="Stale" tone="bear" className="ml-1" /> : null}
                           </td>
                           <td className="py-2 pr-3">{fmtPrice(info.last_bid, d)}</td>
                           <td className="py-2 pr-3">{fmtPrice(info.last_ask, d)}</td>
@@ -423,13 +439,13 @@ export function BridgeView({
             />
           </div>
           <div className="flex gap-2">
-            <button type="button" onClick={handleSaveWebhook} className="btn-primary min-h-[36px]">
+            <button type="button" disabled={testingHook || !webhookUrl.trim()} onClick={handleSaveWebhook} className="btn-primary min-h-[36px]">
               Save
             </button>
             <button
               type="button"
               onClick={handleTestHook}
-              disabled={testingHook || !webhookUrl}
+              disabled={testingHook || !webhookUrl.trim()}
               className="btn-secondary min-h-[36px]"
             >
               <Send className="w-3.5 h-3.5" aria-hidden="true" />
@@ -446,7 +462,7 @@ export function BridgeView({
                 <div key={a.id} className="flex items-center justify-between text-[11.5px] font-mono-num py-1">
                   <span>
                     <strong className="font-sans">{a.symbol}</strong> {a.condition === 'PRICE_ABOVE' ? '≥' : '≤'}{' '}
-                    {fmtPrice(a.target_value, a.symbol === 'XAUUSD' ? 2 : 5)}{' '}
+                    {fmtPrice(a.target_value, savedDigits(a.symbol, a.target_value))}{' '}
                     {a.triggered ? <span className="text-[var(--bull)] font-sans">(Hit)</span> : null}
                   </span>
                   <button

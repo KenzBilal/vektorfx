@@ -17,7 +17,7 @@ import type {
   SignalRecord,
   Timeframe,
 } from '../types';
-import { biasTone, calculatePositionSize, fmtPrice, fmtUtcTime } from '../api';
+import { biasTone, calculatePositionSize, fmtPrice, fmtUtcTime, savedDigits } from '../api';
 import { ProChart, type ChartOverlays } from './ProChart';
 import { SubOscillator } from './SubOscillator';
 import { Sheet } from './Sheet';
@@ -31,7 +31,7 @@ const OVERLAY_ITEMS: Array<{ key: keyof ChartOverlays; label: string; desc: stri
   { key: 'sr', label: 'S / R', desc: 'Clustered support and resistance lines' },
   { key: 'smc', label: 'Structure', desc: 'BOS / CHoCH, latest FVG and order block' },
   { key: 'signal', label: 'Setup levels', desc: 'Entry, stop loss, TP1 and TP2 (when directional)' },
-  { key: 'forecast', label: 'Model band', desc: 'Shown only when trained ML is ready' },
+  { key: 'forecast', label: 'Model band', desc: 'Illustrative scenario, not a confidence interval' },
   { key: 'volume', label: 'Volume', desc: 'Tick volume histogram beneath candles' },
 ];
 
@@ -45,6 +45,7 @@ interface AnalyzeViewProps {
   signals: SignalRecord[];
   timeframe: Timeframe;
   loading: boolean;
+  updating?: boolean;
   theme: 'dark' | 'light';
   livePrice?: number | null;
   spreadPips?: number;
@@ -69,6 +70,7 @@ export function AnalyzeView({
   signals,
   timeframe,
   loading,
+  updating,
   theme,
   livePrice,
   spreadPips,
@@ -115,7 +117,7 @@ export function AnalyzeView({
     });
   }, [analysis, balance, riskPct, spreadPips]);
 
-  const handleCopyPlan = () => {
+  const handleCopyPlan = async () => {
     if (!analysis || !analysis.trade_plan || !riskResult) return;
     const tp = analysis.trade_plan;
     const d = analysis.digits;
@@ -129,7 +131,12 @@ export function AnalyzeView({
       `TP1: ${fmtPrice(tp.tp1, d)} | TP2: ${fmtPrice(tp.tp2, d)} | TP3: ${fmtPrice(tp.tp3, d)}`,
       `R:R (TP2): 1:${tp.rr_tp2} | ${sizeLine}`,
     ].join('\n');
-    navigator.clipboard.writeText(text).catch(() => {});
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      onNotify('Clipboard unavailable.');
+      return;
+    }
     setCopiedPlan(true);
     onNotify('Setup copied to clipboard.');
     setTimeout(() => setCopiedPlan(false), 1600);
@@ -180,8 +187,8 @@ export function AnalyzeView({
   const tone = biasTone(analysis.prediction.bias);
   const d = analysis.digits;
   const displayPrice = livePrice ?? analysis.price;
-  const activeOverlayCount = Object.values(overlays).filter(Boolean).length;
   const modelReady = analysis.prediction.model.ready && analysis.prediction.probabilities !== null;
+  const activeOverlayCount = OVERLAY_ITEMS.filter(({ key }) => overlays[key] && (key !== 'forecast' || modelReady)).length;
   const scoreValue = analysis.prediction.confluence_score ?? analysis.prediction.confidence;
 
   return (
@@ -315,8 +322,9 @@ export function AnalyzeView({
             <ProChart analysis={analysis} overlays={overlays} theme={theme} livePrice={livePrice} />
           </div>
 
+          {updating && <p role="status" className="px-3 py-2 text-[12px]">Updating closed candles…</p>}
           {/* Compact Telemetry Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-mono-num text-[var(--text-muted)]">
+          <div hidden={updating} className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-mono-num text-[var(--text-muted)]">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
               <span>ATR {analysis.indicators.atr_pips}p</span>
               <span>RSI {analysis.indicators.rsi.toFixed(1)}</span>
@@ -343,7 +351,7 @@ export function AnalyzeView({
         </section>
 
         {/* Collapsible Secondary Research Dock */}
-        <section className="panel overflow-hidden">
+        <section hidden={updating} className="panel overflow-hidden">
           <div className="flex items-center justify-between gap-2 px-2 sm:px-3 border-b border-[var(--border-subtle)]">
             <div role="tablist" aria-label="Analysis panels" className="flex items-center gap-0.5 overflow-x-auto no-scrollbar">
               {(
@@ -433,14 +441,14 @@ export function AnalyzeView({
                           <div className="flex items-center justify-between mb-1">
                             <span className="text-[12px] font-semibold">{r.timeframe}</span>
                             <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
-                              RSI {r.rsi.toFixed(0)}
+                              {r.unavailable ? '—' : `RSI ${r.rsi.toFixed(0)}`}
                             </span>
                           </div>
                           <div className={`text-[11px] font-semibold ${rt.text}`}>
                             {r.unavailable ? 'Unavailable' : r.bias}
                           </div>
                           <div className="mt-1 text-[10px] text-[var(--text-muted)] capitalize">
-                            {r.structure.toLowerCase()}
+                            {r.unavailable ? '—' : r.structure.toLowerCase()}
                           </div>
                         </button>
                       );
@@ -554,7 +562,7 @@ export function AnalyzeView({
                       {/* Mobile card list */}
                       <div className="sm:hidden space-y-2">
                         {signals.slice(0, 12).map((s) => {
-                          const sd = s.symbol === 'XAUUSD' ? 2 : 5;
+                          const sd = savedDigits(s.symbol, s.entry, s.sl, s.tp2);
                           return (
                             <div
                               key={s.id}
@@ -636,7 +644,7 @@ export function AnalyzeView({
                           </thead>
                           <tbody>
                             {signals.slice(0, 12).map((s) => {
-                              const sd = s.symbol === 'XAUUSD' ? 2 : 5;
+                              const sd = savedDigits(s.symbol, s.entry, s.sl, s.tp2);
                               return (
                                 <tr key={s.id} className="border-b border-[var(--border-subtle)] last:border-0 hover:bg-[var(--bg-hover)]">
                                   <td className="py-2 pr-3 font-sans font-medium">
@@ -699,7 +707,7 @@ export function AnalyzeView({
       </div>
 
       {/* RIGHT RAIL: Research Summary + Setup & Risk Calculator */}
-      <aside className="flex flex-col gap-3 min-w-0 xl:sticky xl:top-[92px]">
+      <aside hidden={updating} className="flex flex-col gap-3 min-w-0 xl:sticky xl:top-[92px]">
         {/* 1. Signal Summary — crisp tabular, zero fake gauge */}
         <section className="panel p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -714,7 +722,7 @@ export function AnalyzeView({
               {analysis.prediction.bias}
             </span>
             <span className="font-mono-num text-[12px] text-[var(--text-secondary)]">
-              Confluence {scoreValue.toFixed(0)}/100
+              Direction {scoreValue.toFixed(0)}/100
             </span>
           </div>
 
@@ -730,7 +738,7 @@ export function AnalyzeView({
           {modelReady && analysis.prediction.probabilities ? (
             <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[var(--text-secondary)] font-medium">Trained ML</span>
+                <span className="text-[var(--text-secondary)] font-medium">{analysis.prediction.model.calibrated ? 'Calibrated estimates' : 'Uncalibrated scores'}</span>
                 <span className="font-mono-num text-[var(--text-muted)]">
                   OOS {analysis.prediction.model.oos_accuracy?.toFixed(1)}%
                   {analysis.prediction.model.baseline_accuracy !== undefined &&
@@ -752,7 +760,7 @@ export function AnalyzeView({
             </div>
           ) : (
             <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-[var(--text-muted)]">Trained ML</span>
+              <span className="text-[var(--text-muted)]">{analysis.prediction.model.calibrated ? 'Calibrated estimates' : 'Uncalibrated scores'}</span>
               <span className="text-[var(--text-secondary)]">Unavailable (rules only)</span>
             </div>
           )}
@@ -968,7 +976,7 @@ export function AnalyzeView({
           ) : (
             <div className="space-y-3 text-[12px] text-[var(--text-secondary)]">
               <p className="leading-relaxed">
-                Current bias is neutral. No entry, stop loss, or target levels are generated.
+                No current setup. Entry, stop and target levels are unavailable.
               </p>
               {onOpenAlert && (
                 <button type="button" onClick={onOpenAlert} className="btn-secondary w-full min-h-[38px]">

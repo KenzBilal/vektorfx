@@ -43,7 +43,9 @@ TF_MAP: Dict[str, int] = {
 }
 
 
-def resolve_symbol(base: str, suffix: str) -> Optional[str]:
+def resolve_symbol(base: str, suffix: str, gold_symbol: str = "") -> Optional[str]:
+    if base == "XAUUSD" and gold_symbol:
+        return gold_symbol if mt5.symbol_select(gold_symbol, True) else None
     candidates = [f"{base}{suffix}"] if suffix else [f"{base}{s}" for s in DEFAULT_SUFFIXES]
     for cand in candidates:
         if mt5.symbol_select(cand, True):
@@ -51,18 +53,7 @@ def resolve_symbol(base: str, suffix: str) -> Optional[str]:
     return None
 
 
-def estimate_utc_offset_sec(symbol_map: Dict[str, str], explicit_offset: Optional[int]) -> int:
-    if explicit_offset is not None:
-        return int(explicit_offset)
-    now_utc = time.time()
-    for mt5_sym in symbol_map.values():
-        tick = mt5.symbol_info_tick(mt5_sym)
-        if tick and tick.time:
-            diff = tick.time - now_utc
-            # Only trust live-ish ticks (within 15h) when inferring broker server UTC offset
-            if abs(diff) <= 15 * 3600:
-                return int(round(diff / 900.0) * 900)
-    return 0
+PERIOD_SECONDS = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}
 
 
 def push_bars(
@@ -73,6 +64,7 @@ def push_bars(
     count: int,
     meta: Dict[str, object],
     utc_offset: int,
+    verified_from: int,
 ) -> bool:
     ok_all = True
     for sym, mt5_sym in symbol_map.items():
@@ -81,6 +73,7 @@ def push_bars(
             rates = mt5.copy_rates_from_pos(mt5_sym, tf_enum, 1, count)
             if rates is None or len(rates) < 30:
                 continue
+            latest_open = int(time.time()) - PERIOD_SECONDS[tf_name]
             bars = [
                 {
                     "time": int(r["time"]),
@@ -91,7 +84,10 @@ def push_bars(
                     "volume": int(r["tick_volume"]),
                 }
                 for r in rates
+                if verified_from <= int(r["time"]) - utc_offset <= latest_open
             ]
+            if not bars:
+                continue
             bars_sets.append(
                 {
                     "symbol": sym,
@@ -129,10 +125,14 @@ def push_ticks(
         t = mt5.symbol_info_tick(mt5_sym)
         if t is None or t.bid <= 0 or t.ask <= 0:
             continue
+        info = mt5.symbol_info(mt5_sym)
+        if info is None:
+            continue
         ticks.append(
             {
                 "symbol": sym,
                 "broker_symbol": mt5_sym,
+                "digits": int(info.digits),
                 "bid": float(t.bid),
                 "ask": float(t.ask),
                 "time": int(t.time),
@@ -157,6 +157,7 @@ def push_ticks(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stream live MT5 quotes & bars to VektorFX (read-only)")
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="VektorFX backend base URL")
+    parser.add_argument("--gold-symbol", default="", help="Exact verified spot XAUUSD alias, e.g. GOLD#")
     parser.add_argument("--suffix", default="", help="Optional broker symbol suffix (e.g. .m, pro)")
     parser.add_argument(
         "--api-key",
@@ -165,12 +166,15 @@ def main() -> None:
     )
     parser.add_argument("--login", type=int, default=int(os.environ.get("MT5_LOGIN", "0") or 0), help="Optional MT5 login")
     parser.add_argument("--server", default=os.environ.get("MT5_SERVER", ""), help="Optional MT5 server name")
-    parser.add_argument("--utc-offset", type=int, default=None, help="Broker server UTC offset in seconds (e.g. 7200 for UTC+2)")
+    parser.add_argument("--utc-offset", type=int, default=0, help="Explicit seconds to subtract from non-UTC timestamps")
+    parser.add_argument("--verified-from", type=int, default=0, help="Earliest verified Unix UTC second for that offset")
     parser.add_argument("--interval", type=float, default=2.0, help="Quote poll interval seconds")
     parser.add_argument("--bars-interval", type=float, default=30.0, help="OHLCV bar sync interval seconds")
     parser.add_argument("--count", type=int, default=350, help="Bars per timeframe (>=260 recommended)")
     args = parser.parse_args()
 
+    if abs(args.utc_offset) > 50400 or (args.utc_offset and not 1_000_000_000 < args.verified_from <= time.time()):
+        parser.error("Non-UTC timestamps require a verified offset within 14h and --verified-from")
     url = args.url.rstrip("/")
     headers = {"Content-Type": "application/json"}
     if args.api_key:
@@ -202,7 +206,7 @@ def main() -> None:
 
     symbol_map: Dict[str, str] = {}
     for sym in BASE_PAIRS:
-        found = resolve_symbol(sym, args.suffix)
+        found = resolve_symbol(sym, args.suffix, args.gold_symbol)
         if found:
             symbol_map[sym] = found
         else:
@@ -213,7 +217,9 @@ def main() -> None:
         mt5.shutdown()
         sys.exit(1)
 
-    utc_offset = estimate_utc_offset_sec(symbol_map, args.utc_offset)
+    # Native UTC timestamps pass through. An idle tick cannot establish an
+    # offset, and a current offset cannot establish historical DST boundaries.
+    utc_offset = args.utc_offset
     print(
         f"Connected to MT5 ({meta['broker']} / {meta['account']}). "
         f"Mapped {symbol_map} (UTC offset={utc_offset}s) -> {url} (read-only)..."
@@ -227,7 +233,7 @@ def main() -> None:
                 now = time.time()
                 ok = True
                 if now - last_bar_sync >= args.bars_interval:
-                    ok = push_bars(client, url, headers, symbol_map, args.count, meta, utc_offset) and ok
+                    ok = push_bars(client, url, headers, symbol_map, args.count, meta, utc_offset, args.verified_from) and ok
                     if ok:
                         last_bar_sync = now
                 ok = push_ticks(client, url, headers, symbol_map, meta, utc_offset) and ok

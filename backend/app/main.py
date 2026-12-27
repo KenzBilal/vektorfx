@@ -45,6 +45,7 @@ from .security import (
     require_admin_auth,
     require_bridge_auth,
     require_read_auth,
+    read_role_conflict,
     validate_webhook_url,
 )
 
@@ -128,10 +129,10 @@ async def _check_alerts(quotes: List[Dict[str, Any]]) -> None:
         hit = (cond == "PRICE_ABOVE" and price >= target) or (cond == "PRICE_BELOW" and price <= target)
         if hit:
             trigger_alert(alert["id"])
-            spec = PAIR_SPECS[sym]
+            digits = q.get("digits", PAIR_SPECS[sym].digits)
             msg = (
-                f"VektorFX Alert ({q['source']}): {sym} hit {price:.{spec.digits}f} "
-                f"({'≥' if cond == 'PRICE_ABOVE' else '≤'} {target:.{spec.digits}f})"
+                f"VektorFX Alert ({q['source']}): {sym} hit {price:.{digits}f} "
+                f"({'≥' if cond == 'PRICE_ABOVE' else '≤'} {target:.{digits}f})"
             )
             asyncio.create_task(_send_webhook(msg, workspace))
 
@@ -171,13 +172,13 @@ async def _ticker_loop() -> None:
                     df, _src, _fr = await asyncio.to_thread(hub.get_bars_strict, sym, "M5", 2)
                     if df is not None and not df.empty:
                         row = df.iloc[-1]
-                        spec = PAIR_SPECS[sym]
+                        digits = _fr["digits"]
                         latest_bars[sym] = {
                             "time": int(row["time"]),
-                            "open": round(float(row["open"]), spec.digits),
-                            "high": round(float(row["high"]), spec.digits),
-                            "low": round(float(row["low"]), spec.digits),
-                            "close": round(float(row["close"]), spec.digits),
+                            "open": round(float(row["open"]), digits),
+                            "high": round(float(row["high"]), digits),
+                            "low": round(float(row["low"]), digits),
+                            "close": round(float(row["close"]), digits),
                             "volume": int(row["volume"]),
                         }
                 payload["latest_m5"] = latest_bars
@@ -250,6 +251,7 @@ class MT5Input(BaseModel, extra="forbid", allow_inf_nan=False, strict=True):
 
 class MT5TickIn(MT5Input):
     symbol: str
+    digits: Optional[int] = Field(default=None, ge=0, le=8)
     bid: float = Field(gt=0)
     ask: float = Field(gt=0)
     time: Optional[int] = None
@@ -428,15 +430,15 @@ def get_overview(timeframe: str = Query("H1")) -> Dict[str, Any]:
             continue
 
         bars_map[sym] = df
-        analysis = analyze_symbol(sym, tf, df, src, include_bars=False, freshness=freshness)
-        spark = [round(float(x), spec.digits) for x in df["close"].tail(28).tolist()]
+        analysis = analyze_symbol(sym, tf, df, src, include_bars=False, freshness=freshness, digits=freshness["digits"])
+        spark = [round(float(x), analysis["digits"]) for x in df["close"].tail(28).tolist()]
         cards.append(
             {
                 "symbol": sym,
                 "display_name": spec.display_name,
                 "category": spec.category,
                 "accent": spec.accent,
-                "digits": spec.digits,
+                "digits": analysis["digits"],
                 "source": src,
                 "unavailable": False,
                 "freshness": freshness,
@@ -490,7 +492,7 @@ def analyze_pair(
             status_code=503,
             detail=freshness.get("error") or f"No {src} data available for {sym} {tf}.",
         )
-    res = analyze_symbol(sym, tf, df, src, include_bars=True, freshness=freshness)
+    res = analyze_symbol(sym, tf, df, src, include_bars=True, freshness=freshness, digits=freshness["digits"])
     res["quote"] = hub.get_quote(sym) if not use_csv else None
     return res
 
@@ -521,7 +523,7 @@ def multi_timeframe_matrix(symbol: str) -> Dict[str, Any]:
                 }
             )
             continue
-        res = analyze_symbol(sym, tf, df, src, include_bars=False, freshness=freshness)
+        res = analyze_symbol(sym, tf, df, src, include_bars=False, freshness=freshness, digits=freshness["digits"])
         bias = res["prediction"]["bias"]
         if "BUY" in bias:
             bull_count += 1
@@ -592,6 +594,7 @@ def backtest_pair(
         min_confidence=min_confidence,
         slippage_pips=slippage_pips,
         commission_per_lot_rt=commission_per_lot_rt,
+        digits=freshness["digits"],
     )
 
 
@@ -876,7 +879,7 @@ async def ws_stream(websocket: WebSocket) -> None:
     from .security import _const_eq, env_bool, get_admin_token, get_read_token, is_insecure_dev, is_loopback_client
 
     origins = websocket.headers.getlist("origin")
-    if websocket.scope["query_string"] or (origins and (len(origins) != 1 or origins[0] not in get_allowed_origins())):
+    if read_role_conflict() or websocket.scope["query_string"] or (origins and (len(origins) != 1 or origins[0] not in get_allowed_origins())):
         await websocket.close(code=1008)
         return
 

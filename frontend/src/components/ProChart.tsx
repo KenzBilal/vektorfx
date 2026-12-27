@@ -50,6 +50,7 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
     const el = containerRef.current;
     if (!el) return;
 
+    setHoverBar(null);
     const bullColor = isDark ? '#2bb673' : '#157f52';
     const bearColor = isDark ? '#e55365' : '#c43248';
     const gridColor = isDark ? 'rgba(255,255,255,0.045)' : 'rgba(17,19,24,0.055)';
@@ -435,7 +436,7 @@ export function ProChart({ analysis, overlays, theme, livePrice }: ProChartProps
             )}
             {showForecastLegend && (
               <span className="text-[var(--accent-line)] border-l border-[var(--border-subtle)] pl-2.5">
-                -- Model band
+                Illustrative model band
               </span>
             )}
           </div>

@@ -120,7 +120,7 @@ export function getBridgeDownloadUrl(filename: 'VektorFX_Bridge.mq5' | 'mt5_wind
 
 function authHeaders(isAdmin = false): Record<string, string> {
   const h: Record<string, string> = {};
-  const tok = isAdmin ? getAdminToken() : getReadToken() || getAdminToken();
+  const tok = isAdmin ? getAdminToken() : getReadToken();
   if (tok) h.Authorization = `Bearer ${tok}`;
   return h;
 }
@@ -273,6 +273,12 @@ export const api = {
 export function fmtPrice(val: number | undefined | null, digits: number): string {
   if (val === undefined || val === null || Number.isNaN(val)) return '—';
   return val.toFixed(digits);
+}
+
+// Saved levels predate broker precision metadata. Never round away a stored digit.
+export function savedDigits(symbol: PairSymbol, ...prices: number[]): number {
+  return Math.max(symbol === 'XAUUSD' ? 2 : 5,
+    ...prices.map(value => value.toFixed(8).replace(/0+$/, '').split('.')[1].length));
 }
 
 export function fmtUtcTime(epochSec: number | undefined | null): string {

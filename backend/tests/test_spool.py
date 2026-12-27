@@ -140,6 +140,15 @@ class SpoolTests(unittest.TestCase):
             self.bars(bars=bars)
             self.assertEqual(self.read()["history"], {"state": "invalid", "bars": []})
 
+    def test_clock_drift_never_promotes_a_forming_bar(self):
+        self.quotes(utc=NOW+2)
+        row = [NOW+3601, 10, 11, 9, 10, 1]
+        self.bars(utc=NOW+2, bars=[row])
+        assert self.read()["history"]["state"] == "invalid"
+        assert self.read(NOW+1)["history"]["state"] == "available"
+        self.bars(utc=NOW, bars=[row])
+        assert self.read(NOW+1)["history"]["state"] == "invalid"
+
     def test_partial_missing_and_malformed(self):
         (self.root / "quotes.json.tmp").write_text("{")
         self.assertEqual(self.read()["state"], "waiting")
@@ -336,6 +345,9 @@ class SpoolTests(unittest.TestCase):
                 if path == ANALYZE:
                     assert body["prediction"]["model"]["ready"] and body["forecast_path"]
                     assert body["digits"] == 3 and "trade_plan" in body
+                    assert not body["prediction"]["model"]["calibrated"]
+                    assert any("Uncalibrated" in line for line in body["prediction"]["thesis"])
+                    assert body["forecast_path"][0]["mid"] == round(body["price"], 3)
                     for bar, raw in zip(body["bars"], snapshot["history"]["bars"], strict=True):
                         assert raw.items() <= bar.items()
                 else:
@@ -368,3 +380,60 @@ class SpoolTests(unittest.TestCase):
                 headers = {"Origin": ORIGIN, "Authorization": "Bearer " + TOKEN}
                 assert client.get(BACKTEST, headers=headers).status_code == 503
                 run.assert_called_once()
+
+
+def test_session_file_private_no_clobber_and_cleanup(tmp_path, capsys, caplog):
+    from app.readonly import session_file
+
+    directory = tmp_path / "vektorfx"
+    target = directory / "session.json"
+    tmp_path.chmod(0o700)
+    with pytest.raises(RuntimeError):
+        with session_file(tmp_path, ORIGIN, TOKEN, NOW + 28800):
+            assert target.stat().st_mode & 0o777 == 0o600
+            assert directory.stat().st_mode & 0o777 == 0o700
+            assert json.loads(target.read_text()) == dict(token=TOKEN, origin=ORIGIN, expires_at=NOW + 28800)
+            with pytest.raises(FileExistsError), session_file(tmp_path, LOCAL, "z"*43, NOW):
+                pass
+            assert json.loads(target.read_text())["token"] == TOKEN
+            raise RuntimeError("simulated shutdown")
+    assert not list(directory.iterdir())
+    directory.chmod(0o755)
+    with pytest.raises(PermissionError), session_file(tmp_path, LOCAL, TOKEN, NOW):
+        pass
+    directory.rmdir()
+    directory.symlink_to(tmp_path)
+    with pytest.raises(PermissionError), session_file(tmp_path, LOCAL, TOKEN, NOW):
+        pass
+    output = capsys.readouterr()
+    assert TOKEN not in output.out + output.err + caplog.text
+
+
+def test_headless_cli_shares_reader_identity(tmp_path, monkeypatch, capsys):
+    from app import readonly
+    from contextlib import contextmanager
+    import os
+
+    @contextmanager
+    def disposable(runtime, *args):
+        assert runtime == Path("/run/user") / str(os.getuid())
+        with original(tmp_path, *args):
+            yield
+
+    def serve(app, **kwargs):
+        with TestClient(app) as client:
+            data = json.loads((tmp_path / "vektorfx/session.json").read_text())
+            assert data["expires_at"] == NOW + 28800 and data["origin"] == ORIGIN
+            assert not kwargs["access_log"] and kwargs["host"] == "127.0.0.1"
+            headers = {"Origin": ORIGIN, "Authorization": "Bearer " + data["token"]}
+            assert client.get(PATH, headers=headers).status_code == 200
+            assert client.get(PATH, headers=headers | {"Origin": LOCAL}).status_code == 403
+
+    original = readonly.session_file
+    monkeypatch.setattr("sys.argv", ["reader", str(tmp_path), "--vercel-origin", ORIGIN, "--session-file"])
+    monkeypatch.setattr(readonly.time, "time", lambda: NOW)
+    monkeypatch.setattr(readonly, "session_file", disposable)
+    monkeypatch.setattr(readonly.uvicorn, "run", serve)
+    readonly.main()
+    assert not (tmp_path / "vektorfx/session.json").exists()
+    assert not capsys.readouterr().out

@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -71,7 +72,7 @@ FEATURE_LABELS = {
 }
 
 _model_cache_lock = threading.Lock()
-_model_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_model_cache: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
 
 
 def _build_features(ind: pd.DataFrame) -> pd.DataFrame:
@@ -139,11 +140,23 @@ def _make_targets(ind: pd.DataFrame, horizon: int) -> np.ndarray:
     return np.where(fwd_ret > threshold, 2, np.where(fwd_ret < -threshold, 0, 1))
 
 
+def _calibration_window(y: np.ndarray, horizon: int):
+    # Reserve a chronological tail within the outer training set. No training
+    # label may use a close from calibration, even at the boundary.
+    start = len(y) * 3 // 4
+    end = start - horizon
+    if end < 180 or any(np.bincount(part, minlength=3).min() < 12
+                        for part in (y[:end], y[start:])):
+        return None
+    return np.arange(end), np.arange(start, len(y))
+
+
 def _fit_ensemble(
-    X_train: np.ndarray, y_train: np.ndarray, calibrate: bool = False
+    X_train: np.ndarray, y_train: np.ndarray, calibrate: bool = False, horizon: int = 5
 ) -> Tuple[StandardScaler, Any, Any, bool]:
-    scaler = StandardScaler()
-    X_tr_s = scaler.fit_transform(X_train)
+    window = _calibration_window(y_train, horizon) if calibrate else None
+    scaler = StandardScaler().fit(X_train[window[0]] if window else X_train)
+    X_tr_s = scaler.transform(X_train)
 
     rf_base = RandomForestClassifier(
         n_estimators=90, max_depth=5, min_samples_leaf=5, random_state=42, n_jobs=1
@@ -151,12 +164,9 @@ def _fit_ensemble(
     gb_base = GradientBoostingClassifier(
         n_estimators=70, learning_rate=0.05, max_depth=3, random_state=42
     )
-    counts = np.bincount(y_train, minlength=3)
-    can_cal = calibrate and len(X_train) >= 180 and int(np.min(counts[counts > 0])) >= 12 and np.sum(counts > 0) >= 2
-    if can_cal:
-        cv_n = 3 if int(np.min(counts[counts > 0])) >= 12 else 2
-        rf = CalibratedClassifierCV(rf_base, method="sigmoid", cv=cv_n)
-        gb = CalibratedClassifierCV(gb_base, method="sigmoid", cv=cv_n)
+    if window:
+        rf = CalibratedClassifierCV(rf_base, method="sigmoid", cv=[window], ensemble=True)
+        gb = CalibratedClassifierCV(gb_base, method="sigmoid", cv=[window], ensemble=True)
         rf.fit(X_tr_s, y_train)
         gb.fit(X_tr_s, y_train)
         return scaler, rf, gb, True
@@ -169,17 +179,25 @@ def _fit_ensemble(
 def _train_or_get_model(
     symbol: str, timeframe: str, source: str, ind: pd.DataFrame, horizon: int = 5
 ) -> Dict[str, Any]:
-    cache_key = (symbol, timeframe, source)
+    cache_key = (symbol, timeframe, source, horizon)
     bar_sig = (len(ind), int(ind["time"].iloc[-1]) if len(ind) else 0)
     now = time.time()
 
     with _model_cache_lock:
         cached = _model_cache.get(cache_key)
-        # A re-export can correct MT5 candles without changing count or last open.
+        # Corrected candles and new CSV uploads can share a count and final timestamp.
         if (cached and cached["bar_sig"] == bar_sig and (now - cached["trained_at"]) < 120
-                and (source != "MT5" or cached["inputs"].equals(ind))):
+                and cached["inputs"].equals(ind)):
             return cached
 
+    result = _train_model(ind, horizon, bar_sig, now)
+    result["inputs"] = ind.copy()
+    with _model_cache_lock:
+        _model_cache[cache_key] = result
+    return result
+
+
+def _train_model(ind, horizon, bar_sig, now):
     if _is_flat_series(ind):
         return _unavailable_model(bar_sig, now, "Flat price series — no variance for ML training.")
 
@@ -211,7 +229,7 @@ def _train_or_get_model(
     if len(np.unique(y_train)) < 2:
         return _unavailable_model(bar_sig, now, "Single-class training window — cannot train ensemble.")
 
-    scaler, rf, gb, calibrated = _fit_ensemble(X_train, y_train, calibrate=True)
+    scaler, rf, gb, calibrated = _fit_ensemble(X_train, y_train, calibrate=True, horizon=horizon)
     X_te_s = scaler.transform(X_test)
     p_ens = 0.52 * _expand_proba(rf, X_te_s) + 0.48 * _expand_proba(gb, X_te_s)
     pred_cls = np.argmax(p_ens, axis=1)
@@ -222,7 +240,7 @@ def _train_or_get_model(
     maj_cls = int(np.bincount(y_train, minlength=3).argmax())
     baseline_acc = float(np.mean(y_test == maj_cls)) * 100.0
 
-    # Refit uncalibrated trees strictly for feature importance transparency, plus full model for live inference
+    # Refit uncalibrated trees strictly for feature importance transparency, never for inference or evaluation
     imp_rf = RandomForestClassifier(n_estimators=90, max_depth=5, min_samples_leaf=5, random_state=42, n_jobs=1)
     imp_gb = GradientBoostingClassifier(n_estimators=70, learning_rate=0.05, max_depth=3, random_state=42)
     full_scaler = StandardScaler()
@@ -254,10 +272,6 @@ def _train_or_get_model(
         "scaler": scaler,
         "reason": None,
     }
-    with _model_cache_lock:
-        if source == "MT5":
-            result["inputs"] = ind.copy()
-        _model_cache[cache_key] = result
     return result
 
 
@@ -425,11 +439,14 @@ def analyze_symbol(
     include_bars: bool = True,
     horizon: int = 5,
     freshness: Optional[Dict[str, Any]] = None,
+    digits: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Full technical confluence + strictly optional trained ML prediction + Trade Plan."""
     spec = PAIR_SPECS[symbol]
+    if digits is not None:
+        spec = replace(spec, digits=digits)
     ind = compute_indicators(df, symbol)
-    smc = detect_smc_structure(ind, symbol)
+    smc = detect_smc_structure(ind, symbol, spec.digits)
     flat = _is_flat_series(ind)
     model_pack = _train_or_get_model(symbol, timeframe, source, ind, horizon=horizon)
 
@@ -540,7 +557,7 @@ def analyze_symbol(
             thesis.append(f"Unfilled {'Bullish' if fg['type'] == 'BULLISH_FVG' else 'Bearish'} FVG ({fg['bottom']:.{spec.digits}f}–{fg['top']:.{spec.digits}f}).")
         if model_pack["model_ready"] and ml_probs is not None:
             thesis.append(
-                f"Purged ML ensemble: {ml_probs[2]*100:.0f}% Up / {ml_probs[0]*100:.0f}% Down "
+                f"{'Calibrated estimates' if model_pack['calibrated'] else 'Uncalibrated model scores'}: {ml_probs[2]*100:.0f}% Up / {ml_probs[0]*100:.0f}% Down "
                 f"(OOS {model_pack['oos_accuracy']:.1f}% vs {model_pack['baseline_accuracy']:.1f}% baseline)."
             )
         else:
@@ -672,6 +689,7 @@ def run_walk_forward_backtest(
     slippage_pips: Optional[float] = None,
     commission_per_lot_rt: Optional[float] = None,
     window_folds: int = 4,
+    digits: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Genuine expanding rolling walk-forward backtest (simulation-only).
 
@@ -683,6 +701,8 @@ def run_walk_forward_backtest(
     - Conservative SL-before-TP intrabar tie-break.
     """
     spec = PAIR_SPECS[symbol]
+    if digits is not None:
+        spec = replace(spec, digits=digits)
     eff_spread_pips = spec.base_spread_pips
     eff_slip_pips = spec.default_slippage_pips if slippage_pips is None else max(0.0, float(slippage_pips))
     eff_comm_usd = spec.commission_per_lot_rt if commission_per_lot_rt is None else max(0.0, float(commission_per_lot_rt))
@@ -697,7 +717,8 @@ def run_walk_forward_backtest(
         "Simulation-only evaluation; no live orders placed.",
         "Intrabar OHLC cannot prove exact tick ordering; SL is checked before TP conservatively.",
         "Fixed spread/slippage assumptions may underestimate rollover or news spikes.",
-        "Requires long real broker histories (1,000+ bars) for statistically meaningful edge claims.",
+        "Historical results do not establish an edge on future data.",
+        "Folds use a trailing EMA structure proxy and uncalibrated models when available.",
     ]
     if source == "DEMO":
         limitations.insert(0, "SYNTHETIC DEMO DATA — results are NOT real-market evidence.")
@@ -780,6 +801,7 @@ def run_walk_forward_backtest(
     all_y_test: List[int] = []
     all_preds: List[int] = []
 
+    next_signal = first_oos
     for f_idx in range(folds):
         oos_start = first_oos + f_idx * fold_size
         oos_end = last_oos if f_idx == folds - 1 else (oos_start + fold_size)
@@ -803,7 +825,7 @@ def run_walk_forward_backtest(
                 ]
 
         fold_trades = 0
-        i = oos_start
+        i = max(oos_start, next_signal)
         while i < oos_end:
             ml_probs: Optional[Tuple[float, float, float]] = None
             if fold_model is not None:
@@ -919,7 +941,7 @@ def run_walk_forward_backtest(
                 }
             )
             fold_trades += 1
-            i = exit_idx + 1  # non-overlapping positions
+            i = next_signal = exit_idx + 1  # also across fold boundaries
 
         fold_summaries.append(
             {
@@ -938,7 +960,7 @@ def run_walk_forward_backtest(
     gross_win = sum(t["pnl_r"] for t in wins)
     gross_loss = abs(sum(t["pnl_r"] for t in losses))
     win_rate = (len(wins) / total * 100.0) if total else 0.0
-    pf = (gross_win / gross_loss) if gross_loss > 0 else (round(gross_win, 2) if gross_win > 0 else 0.0)
+    pf = (gross_win / gross_loss) if gross_loss > 0 else None
     avg_r = (sum(t["pnl_r"] for t in trades) / total) if total else 0.0
 
     bh_ret = ((closes[last_oos] / max(closes[first_oos], 1e-9)) - 1.0) * 100.0
@@ -953,6 +975,7 @@ def run_walk_forward_backtest(
         "timeframe": timeframe,
         "source": source,
         "is_synthetic": source == "DEMO",
+        "digits": spec.digits,
         "rr_target": rr_target,
         "min_confidence": min_confidence,
         "costs": {

@@ -1104,7 +1104,7 @@ class LocalEngine {
       metrics: {
         total_trades: total,
         win_rate: total ? round((wins.length / total) * 100, 1) : 0,
-        profit_factor: gl > 0 ? round(gw / gl, 2) : round(gw, 2),
+        profit_factor: gl > 0 ? round(gw / gl, 2) : null,
         expected_r: round(avgR, 2),
         total_return_pct: round(equity - 100, 2),
         max_drawdown_pct: round(maxDd, 2),

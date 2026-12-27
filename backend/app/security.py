@@ -133,8 +133,15 @@ def require_admin_auth(request: Request) -> None:
     )
 
 
+def read_role_conflict() -> bool:
+    read, admin, bridge = get_read_token(), get_admin_token(), get_bridge_key()
+    return bool((read and read in (admin, bridge)) or (admin and admin == bridge))
+
+
 def require_read_auth(request: Request) -> None:
     """Allows read access with READ_TOKEN or ADMIN_TOKEN; open only when unconfigured on loopback dev."""
+    if read_role_conflict():
+        raise HTTPException(status_code=403, detail="Configure distinct tokens.")
     read_tok = get_read_token()
     admin_tok = get_admin_token()
     if read_tok or admin_tok:

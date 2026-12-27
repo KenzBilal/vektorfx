@@ -244,3 +244,16 @@ describe('MT5 projection', () => {
     expect(test).not.toMatch(/Import CSV|type="file"/);
   });
 });
+
+it('rejects invalid model distributions and inconsistent backtest precision', async () => {
+  const { snapshot, analysis, backtest } = fixture();
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  for (const probabilities of [{ up: 120, flat: -20, down: 0 }, { up: 5, down: 2, flat: 20 }, {}]) {
+    const prediction = { ...analysis.prediction, model: { ready: true }, probabilities };
+    fetch.mockResolvedValueOnce(Response.json({ ...analysis, prediction, forecast_path: [{}, {}] }));
+    await expect(readAnalysis(session, snapshot)).rejects.toThrow();
+  }
+  fetch.mockResolvedValueOnce(Response.json({ ...backtest, digits: 2 }));
+  await expect(readBacktest(session, snapshot, 2.25, 51)).rejects.toThrow();
+});

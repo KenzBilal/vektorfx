@@ -407,7 +407,7 @@ class MarketDataHub:
         if not q or now - q["updated_at"] > config.STALE_QUOTE_SEC:
             return True
         return self._spool_pairs is not None and (
-            q["symbol"] not in self._spool_pairs or now - q["exported_at"] > 12
+            q.get("session") == "unknown" or q["symbol"] not in self._spool_pairs or now - q["exported_at"] > 12
             or now - q["updated_at"] > 30
         )
 
@@ -437,6 +437,7 @@ class MarketDataHub:
         now = time.time()
         ts_utc = self._normalize_mt5_time(payload["time"], offset_val) if payload.get("time") is not None else int(now)
         alias = payload.get("broker_symbol") or sym
+        digits = spec.digits if payload.get("digits") is None else payload["digits"]
         mid = (bid + ask) / 2.0
         spread_pips = round((ask - bid) / spec.pip_size, 1)
 
@@ -461,14 +462,15 @@ class MarketDataHub:
 
             quote = {
                 "symbol": sym,
+                "digits": digits,
                 "broker_symbol": self._mt5_broker_symbols.get(sym),
                 "bid": bid,
                 "ask": ask,
-                "mid": round(mid, spec.digits),
+                "mid": round(mid, digits),
                 "spread_pips": max(0.0, spread_pips),
                 "change_pct": round(((mid - prev_day_close) / max(prev_day_close, 1e-9)) * 100.0, 3),
-                "high_24h": round(max(h24, mid), spec.digits),
-                "low_24h": round(min(l24, mid), spec.digits),
+                "high_24h": round(max(h24, mid), digits),
+                "low_24h": round(min(l24, mid), digits),
                 "updated_at": ts_utc,
                 "received_at": int(now),
                 "exported_at": payload.get("exported_at", int(now)),
@@ -729,6 +731,7 @@ class MarketDataHub:
             quote_stale = self._stale(q, now)
             bar_stale = last_candle_at is None or (now - last_candle_at) > stale_after
             if self._spool_pairs is not None:
+                bar_stale |= last_candle_at is None or now - last_candle_at >= TIMEFRAME_SECONDS[timeframe] * 2 + 30
                 bar_stale |= now - self._spool_history.get((symbol, timeframe), 0) > 60
             is_stale = quote_stale or bar_stale
         elif source == "MARKET":
@@ -742,6 +745,7 @@ class MarketDataHub:
 
         return {
             "source": source,
+            "digits": q.get("digits", spec.digits) if q else spec.digits,
             "is_synthetic": source == "DEMO",
             "is_live": source == "MT5" and not is_stale and not closed_mkt,
             "is_delayed": source == "MARKET",
@@ -938,6 +942,7 @@ class MarketDataHub:
                     "timeframes": tfs,
                     "bars_count": {tf: int(len(self._mt5_bars[sym][tf])) for tf in tfs},
                     "last_candle_at": {tf: int(self._mt5_bars[sym][tf].iloc[-1]["time"]) for tf in tfs if len(self._mt5_bars[sym][tf])},
+                    "digits": q["digits"] if q else PAIR_SPECS[sym].digits,
                     "last_bid": q["bid"] if q else None,
                     "last_ask": q["ask"] if q else None,
                     "spread_pips": q["spread_pips"] if q else None,
