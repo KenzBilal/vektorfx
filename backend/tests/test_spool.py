@@ -21,6 +21,49 @@ ANALYZE = "/v1/analyze/XAUUSD/H1"
 BACKTEST = "/v1/backtest/XAUUSD/H1/2.25/51"
 
 
+def test_browser_preflight_and_bearer(tmp_path, isolated_db, caplog, capsys):
+    caplog.set_level("DEBUG")
+    preflight = {"Origin": ORIGIN, "Access-Control-Request-Method": "GET",
+                 "Access-Control-Request-Headers": "authorization, Ngrok-Skip-Browser-Warning"}
+    headers = {"Origin": ORIGIN, "ngrok-skip-browser-warning": "1"}
+    wrong = "z" * 43
+    with TestClient(create_app(tmp_path, ORIGIN, TOKEN)) as client:
+        for path in (PATH, ANALYZE, BACKTEST):
+            pre = client.options(path, headers=preflight)
+            assert pre.status_code == 204 and not pre.content
+            assert pre.headers["access-control-allow-origin"] == ORIGIN
+            assert pre.headers["access-control-allow-methods"] == "GET"
+            assert pre.headers["access-control-allow-headers"] == "Authorization, ngrok-skip-browser-warning"
+            assert 0 < int(pre.headers["access-control-max-age"]) <= 600
+            assert "access-control-allow-credentials" not in pre.headers
+            for extra in ({}, {"Authorization": "Bearer " + wrong}):
+                response = client.get(path, headers=headers | extra)
+                assert response.status_code == 401 and not response.content
+                assert response.headers["access-control-allow-origin"] == ORIGIN
+                assert response.headers["cache-control"] == "no-store"
+        auth = headers | {"Authorization": "Bearer " + TOKEN}
+        assert client.get(PATH, headers=auth).status_code == 200
+        with patch("app.readonly.time") as clock:
+            clock.monotonic.return_value = 1e12
+            assert client.get(PATH, headers=auth).status_code == 401
+        for extra in ({"Origin": "https://other.vercel.app"}, {"Origin": ORIGIN + ".invalid"},
+                      {"Access-Control-Request-Method": "POST"},
+                      {"Access-Control-Request-Headers": "authorization, x-api-key"}):
+            denied = client.options(PATH, headers=preflight | extra)
+            assert denied.status_code == 403 and "access-control-allow-headers" not in denied.headers
+        for path in ("/api/settings", PATH + "?x=1", "/v1/market/USDJPY/H1", "/v1/analyze/XAUUSD/M1",
+                     "/v1/backtest/XAUUSD/H1/5.01/55", "/v1/backtest/XAUUSD/H1/2/91"):
+            assert client.options(path, headers=preflight).status_code == 404
+    with TestClient(create_app(tmp_path, LOCAL, TOKEN)) as client:
+        assert client.options(PATH, headers=preflight | {"Origin": LOCAL}).status_code == 403
+        local = client.options(PATH, headers={"Origin": LOCAL, "Access-Control-Request-Method": "GET",
+                                              "Access-Control-Request-Headers": "authorization"})
+        assert local.status_code == 204 and local.headers["access-control-allow-headers"] == "Authorization"
+    output = capsys.readouterr()
+    for secret in (TOKEN, wrong):
+        assert secret not in caplog.text + output.out + output.err
+
+
 class SpoolTests(unittest.TestCase):
     @pytest.fixture(autouse=True)
     def setup_spool(self, isolated_db, tmp_path, monkeypatch):

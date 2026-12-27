@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AnalyzeView } from '../components/AnalyzeView';
 import { BacktestView } from '../components/BacktestView';
 import { localEngine } from '../localEngine';
-import { marketLive, readAnalysis, readBacktest, type Snapshot } from '../market';
+import { LOCAL_READER, marketLive, readAnalysis, readBacktest, type Snapshot } from '../market';
+import { watchMarket } from '../useMarket';
 
 const session = { origin: 'https://reader.invalid', token: 'x'.repeat(43) };
 
@@ -43,22 +44,141 @@ function fixture() {
   return { snapshot, quote, analysis, backtest };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe('reader polling', () => {
+  function browser(hidden = false) {
+    vi.useFakeTimers();
+    vi.setSystemTime(1800000000000);
+    const doc = Object.assign(new EventTarget(), { hidden });
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('window', globalThis);
+    const fetch = vi.fn(async () => Response.json(fixture().snapshot));
+    vi.stubGlobal('fetch', fetch);
+    const update = vi.fn<Parameters<typeof watchMarket>[3]>();
+    const latest = () => update.mock.calls.at(-1)![0];
+    function hide(value: boolean) {
+      doc.hidden = value;
+      doc.dispatchEvent(new Event('visibilitychange'));
+    }
+    return { fetch, update, latest, hide };
+  }
+
+  it.each([[LOCAL_READER, 2000], [session.origin, 10000], ['https://fixture.ngrok-free.dev', 10000]] as const)(
+    'polls %s at %i ms, pauses when hidden and refreshes on return', async (origin, delay) => {
+      const { fetch, update, latest, hide } = browser(true);
+      const stop = watchMarket({ ...session, origin }, 'XAUUSD', 'H1', update);
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(fetch).not.toHaveBeenCalled();
+      hide(false);
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(marketLive(latest().data!)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      hide(true);
+      expect(latest().data).toBeNull();
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      hide(false);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      stop();
+      hide(true);
+      hide(false);
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+  it('ignores late responses across hide and resume and retries temporary failures', async () => {
+    const { fetch, update, latest, hide } = browser();
+    let finish!: (response: Response) => void;
+    fetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const stop = watchMarket(session, 'XAUUSD', 'H1', update);
+    hide(true);
+    hide(false);
+    finish(Response.json(fixture().snapshot));
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(latest().data).toBeNull();
+    expect(latest().error).toContain('Retrying');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(latest().data?.state).toBe('connected');
+    stop();
+  });
+
+  it('ages quote, history and exporter independently while waiting for the next response', async () => {
+    const { fetch, update, latest } = browser();
+    const { snapshot, quote } = fixture();
+    quote.utc_ms -= 29000;
+    snapshot.history.exported_at! -= 58;
+    snapshot.exported_at! -= 9;
+    fetch.mockResolvedValueOnce(Response.json(snapshot));
+    const stop = watchMarket(session, 'XAUUSD', 'H1', update);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(marketLive(latest().data!)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(latest().data?.quotes.XAUUSD?.state).toBe('stale');
+    expect(marketLive(latest().data!)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(latest().data?.history.state).toBe('stale');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(latest().data?.state).toBe('stale');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it.each([401, 403])('stops on %i even after visibility changes and never logs the bearer', async status => {
+    const { fetch, update, latest, hide } = browser();
+    const log = vi.fn();
+    vi.stubGlobal('console', { ...console, log, warn: log, error: log, debug: log, info: log });
+    fetch.mockResolvedValueOnce(new Response(session.token, { status }));
+    const rejected = vi.fn();
+    watchMarket({ ...session, onRejected: rejected }, 'XAUUSD', 'H1', update);
+    await vi.advanceTimersByTimeAsync(0);
+    hide(true);
+    hide(false);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(rejected).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(latest().data).toBeNull();
+    expect(latest().error).toContain('Session rejected');
+    expect(latest().error).not.toContain(session.token);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('stops the entire session on a projection rejection', async () => {
+    const { fetch, update, latest } = browser();
+    watchMarket(session, 'XAUUSD', 'H1', update);
+    await vi.advanceTimersByTimeAsync(0);
+    fetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await expect(readAnalysis(latest().reader, latest().data!)).rejects.toThrow(/Session rejected/);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(latest().data).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('MT5 projection', () => {
-  it('only uses the two scoped reader paths with the in-memory bearer', async () => {
+  it.each([session.origin, 'https://fixture.ngrok-free.app'])('uses the two scoped projection paths on %s', async origin => {
+    const reader = { ...session, origin };
     const { snapshot, analysis, backtest } = fixture();
     const fetch = vi.fn().mockResolvedValueOnce(Response.json(analysis)).mockResolvedValueOnce(Response.json(backtest));
     vi.stubGlobal('fetch', fetch);
-    expect(await readAnalysis(session, snapshot)).toEqual(analysis);
-    expect(await readBacktest(session, snapshot, 2.25, 51)).toEqual(backtest);
+    expect(await readAnalysis(reader, snapshot)).toEqual(analysis);
+    expect(await readBacktest(reader, snapshot, 2.25, 51)).toEqual(backtest);
+    const headers: Record<string, string> = { Authorization: 'Bearer ' + session.token };
+    if (origin !== session.origin) headers['ngrok-skip-browser-warning'] = '1';
     const options = expect.objectContaining({
-      headers: { Authorization: 'Bearer ' + session.token }, credentials: 'omit',
+      headers, credentials: 'omit',
       redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
     });
     expect(fetch.mock.calls).toEqual([
-      [session.origin + '/v1/analyze/XAUUSD/H1', options],
-      [session.origin + '/v1/backtest/XAUUSD/H1/2.25/51', options],
+      [origin + '/v1/analyze/XAUUSD/H1', options],
+      [origin + '/v1/backtest/XAUUSD/H1/2.25/51', options],
     ]);
   });
 

@@ -33,6 +33,33 @@ describe('MT5 read-only reader', () => {
     }));
   });
 
+  it('adds the browser warning header only for a single free ngrok HTTPS label', async () => {
+    const fetch = vi.fn(async () => Response.json(payload));
+    vi.stubGlobal('fetch', fetch);
+    for (const suffix of ['app', 'dev']) {
+      const url = 'https://reader-42.ngrok-free.' + suffix;
+      await readMarket(connection(url + '/', token, page), 'AUDUSD', 'M5');
+      expect(fetch).toHaveBeenLastCalledWith(url + '/v1/market/AUDUSD/M5', expect.objectContaining({
+        headers: { Authorization: 'Bearer ' + token, 'ngrok-skip-browser-warning': '1' },
+        credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+      }));
+    }
+    for (const host of ['ngrok-free.app', 'otherngrok-free.dev', 'x.ngrok-free.app.evil.invalid',
+      'x.y.ngrok-free.dev', '-x.ngrok-free.app', 'x-.ngrok-free.app', 'x_y.ngrok-free.dev',
+      'x.ngrok-free.dev:8443', 'x.ngrok-free.app.', 'x'.repeat(64) + '.ngrok-free.dev']) {
+      const url = 'https://' + host;
+      await readMarket(connection(url, token, page), 'AUDUSD', 'M5');
+      expect(fetch).toHaveBeenLastCalledWith(url + '/v1/market/AUDUSD/M5', expect.objectContaining({
+        headers: { Authorization: 'Bearer ' + token },
+      }));
+    }
+    await readMarket(connection(LOCAL_READER, token, LOCAL_ORIGIN), 'AUDUSD', 'M5');
+    expect(fetch).toHaveBeenLastCalledWith(LOCAL_READER + '/v1/market/AUDUSD/M5', expect.objectContaining({
+      headers: { Authorization: 'Bearer ' + token },
+    }));
+    expect(() => connection('http://x.ngrok-free.app', token, page)).toThrow();
+  });
+
   it('rejects expired, synthetic, delayed, mismatched and forming data', async () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 401 }));
     vi.stubGlobal('fetch', fetchMock);

@@ -92,6 +92,14 @@ def smoke(root: Path, origin: str, *args: str):
         headers = {"Origin": origin}
         with httpx.Client(base_url="http://127.0.0.1:8767", trust_env=False) as client:
             url = "/v1/market/XAUUSD/H1"
+            if args[0] == "remote-reader":
+                pre = client.options(url, headers=headers | {
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "authorization,ngrok-skip-browser-warning",
+                })
+                assert pre.status_code == 204 and pre.headers["access-control-allow-origin"] == origin
+                assert "ngrok-skip-browser-warning" in pre.headers["access-control-allow-headers"]
+                headers["ngrok-skip-browser-warning"] = "1"
             assert client.get(url, headers=headers).status_code == 401
             headers["Authorization"] = "Bearer " + token
             body = client.get(url, headers=headers).raise_for_status().json()

@@ -21,8 +21,11 @@ from .spool import PAIRS, PERIOD, SpoolReader
 
 LOCAL = "http://127.0.0.1:5173"
 VERCEL = r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app"
-SERIES = r"[A-Z]{6}/[A-Z0-9]{2,3}"
-ROUTES = re.compile(rf"/v1/(?:(?:market|analyze)/{SERIES}|backtest/{SERIES}/[1-5](?:\.[0-9]{{1,2}})?/[0-9]{{2}})")
+SERIES = rf"(?:{'|'.join(PAIRS)})/(?:{'|'.join(PERIOD)})"
+ROUTES = re.compile(
+    rf"/v1/(?:(?:market|analyze)/{SERIES}|backtest/{SERIES}/"
+    r"(?:[1-4](?:\.[0-9]{1,2})?|5(?:\.00?)?)/(?:4[5-9]|[5-8][0-9]|90))"
+)
 
 
 def usable(snapshot, minimum):
@@ -75,9 +78,17 @@ def create_app(root: Path, origin: str, token: str | None = None):
         if request.url.query or not ROUTES.fullmatch(request.url.path):
             return Response(status_code=404, headers=cors)
         if request.method == "OPTIONS":
-            if headers.getlist("access-control-request-method") != ["GET"]:
+            allowed = ["Authorization"]
+            if remote:
+                allowed.append("ngrok-skip-browser-warning")
+            requested = {name.strip().lower() for line in headers.getlist("access-control-request-headers")
+                         for name in line.split(",")}
+            if (headers.getlist("access-control-request-method") != ["GET"]
+                    or not requested.issubset(name.lower() for name in allowed)):
                 return Response(status_code=403, headers=cors)
-            cors.update({"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "Authorization"})
+            cors.update({"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": ", ".join(allowed)})
+            if remote:
+                cors["Access-Control-Max-Age"] = "600"
             return Response(status_code=204, headers=cors)
         if request.method != "GET":
             return Response(status_code=405, headers=cors)

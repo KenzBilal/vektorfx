@@ -4,7 +4,7 @@ import { fmtPrice } from '../api';
 import { useMarket } from '../useMarket';
 import { LOCAL_PAIRS, LOCAL_TFS, localEngine } from '../localEngine';
 import {
-  connection, LOCAL_ORIGIN, LOCAL_READER, marketLive, readAnalysis, readBacktest,
+  connection, LOCAL_ORIGIN, LOCAL_READER, marketLive, readAnalysis, readBacktest, sessionRejected,
   type Connection, type Snapshot,
 } from '../market';
 import { AnalyzeView } from './AnalyzeView';
@@ -15,10 +15,12 @@ import { StatusBadge } from './StatusBadge';
 
 export function MarketConnect({
   active,
+  expired,
   onConnect,
   onExit,
 }: {
   active: boolean;
+  expired: boolean;
   onConnect: (session: Connection) => void;
   onExit: () => void;
 }) {
@@ -85,9 +87,9 @@ export function MarketConnect({
           </button>
         )}
       </div>
-      {error && (
+      {(error || expired) && (
         <p role="alert" className="text-[12px] text-[var(--gold)]">
-          {error}
+          {error || sessionRejected}
         </p>
       )}
     </section>
@@ -280,7 +282,7 @@ function ReaderAnalysis({ data, session, selectFrame, sizing, setSizing }: {
 function ConnectedMarket({ session }: { session: Connection }) {
   const [symbol, selectPair] = useState<PairSymbol>('XAUUSD');
   const [frame, selectFrame] = useState<Timeframe>('H1');
-  const { data, error } = useMarket(session, symbol, frame);
+  const { data, reader, error } = useMarket(session, symbol, frame);
   const quote = data?.quotes[symbol];
   const [view, setView] = useState<'Analysis' | 'Backtest' | 'Chart'>('Analysis');
   const [notice, setNotice] = useState('');
@@ -329,7 +331,7 @@ function ConnectedMarket({ session }: { session: Connection }) {
         <ReaderAnalysis
           key={data.history.revision}
           data={data}
-          session={session}
+          session={reader}
           selectFrame={selectFrame}
           sizing={sizing}
           setSizing={setSizing}
@@ -342,12 +344,12 @@ function ConnectedMarket({ session }: { session: Connection }) {
             defaultSymbol={symbol}
             defaultTimeframe={frame}
             theme="dark"
-            onNotify={setNotice}
+            onNotify={message => { if (!reader.signal?.aborted) setNotice(message); }}
             reader={{
               selectPair, selectFrame,
               run: (rr, confidence) => {
                 setNotice('');
-                return readBacktest(session, data, rr, confidence);
+                return readBacktest(reader, data, rr, confidence);
               },
             }}
           />
@@ -375,7 +377,8 @@ function ConnectedMarket({ session }: { session: Connection }) {
 }
 
 export default function MarketApp() {
-  const [session, setSession] = useState<Connection | null>(null);
+  const [session, setSession] = useState<Connection | null | 'expired'>(null);
+  const active = session === 'expired' ? null : session;
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -388,8 +391,10 @@ export default function MarketApp() {
         </div>
       </header>
       <main className="mx-auto max-w-[1500px] p-3 sm:p-4 space-y-3">
-        <MarketConnect active={!!session} onConnect={setSession} onExit={() => setSession(null)} />
-        {session && <ConnectedMarket session={session} />}
+        <MarketConnect active={!!active} expired={session === 'expired'}
+          onConnect={next => setSession({ ...next, onRejected: () => setSession('expired') })}
+          onExit={() => setSession(null)} />
+        {active && <ConnectedMarket session={active} />}
       </main>
     </div>
   );

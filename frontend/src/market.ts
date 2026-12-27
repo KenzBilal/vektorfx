@@ -2,7 +2,9 @@ import type { AnalysisResponse, BacktestResponse, Bar, FreshnessInfo, PairSymbol
 
 export const LOCAL_ORIGIN = 'http://127.0.0.1:5173';
 export const LOCAL_READER = 'http://127.0.0.1:8767';
-export type Connection = { origin: string; token: string };
+export type Connection = { origin: string; token: string; signal?: AbortSignal; onRejected?: () => void };
+const ngrokFree = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ngrok-free\.(?:app|dev)$/;
+export const sessionRejected = 'Session rejected or expired. Reconnect with a current reader token.';
 export type MarketQuote = {
   alias: string;
   digits: number;
@@ -41,16 +43,23 @@ export function connection(url: string, token: string, page: string): Connection
   return { origin: target.origin, token };
 }
 
-async function readerGet({ origin, token }: Connection, path: string, timeout: number) {
+async function readerGet({ origin, token, signal, onRejected }: Connection, path: string, timeout: number) {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  if (ngrokFree.test(origin)) headers['ngrok-skip-browser-warning'] = '1';
+  const deadline = AbortSignal.timeout(timeout);
   const response = await fetch(`${origin}/v1/${path}`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers,
     credentials: 'omit',
     redirect: 'error',
     referrerPolicy: 'no-referrer',
     cache: 'no-store',
-    signal: AbortSignal.timeout(timeout),
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
-  if (response.status === 401) throw new Error('Session rejected or expired. Reconnect in MT5 Bridge.');
+  signal?.throwIfAborted();
+  if (response.status === 401 || response.status === 403) {
+    onRejected?.();
+    throw new Error(sessionRejected);
+  }
   if (!response.ok) throw new Error('Reader unavailable');
   return response.json();
 }
@@ -79,16 +88,50 @@ export async function readMarket(session: Connection, symbol: PairSymbol, tf: Ti
   return data;
 }
 
+// Use the same expiry times for rendering and for gating analysis between polls.
+// The age limits are inclusive, while the closed-bar rollover is exclusive.
+function exportExpiry(data: Snapshot) {
+  return Math.min(data.as_of, data.exported_at ?? 0) * 1000 + 12000 + 1;
+}
+
+function historyExpiry(data: Snapshot) {
+  const last = data.history.bars.at(-1);
+  if (!last) return 0;
+  return Math.min((data.history.exported_at ?? 0) * 1000 + 60000 + 1,
+    (last.time + periods[data.timeframe] * 2 + 30) * 1000);
+}
+
+function quoteExpiry(q: MarketQuote) {
+  return q.utc_ms + 30000 + 1;
+}
+
+export function ageMarket(data: Snapshot) {
+  if (data.state !== 'connected') return { snapshot: data, delay: null };
+  const now = Date.now();
+  const connected = Math.abs(now - data.as_of * 1000) <= 12000 && now < exportExpiry(data);
+  const deadlines = [exportExpiry(data), historyExpiry(data)];
+  const quotes = Object.fromEntries(Object.entries(data.quotes).map(([pair, q]) => {
+    const stale = q.state === 'fresh' && (!connected || now >= quoteExpiry(q));
+    deadlines.push(quoteExpiry(q));
+    const age = Math.max(0, Math.round((now - q.utc_ms) / 100) / 10);
+    return [pair, { ...q, state: stale ? 'stale' : q.state, age_seconds: age }];
+  }));
+  const history = data.history;
+  const snapshot: Snapshot = {
+    ...data, quotes, state: connected ? 'connected' : 'stale',
+    history: history.state === 'available' && now >= historyExpiry(data) ? { ...history, state: 'stale' } : history,
+  };
+  const next = Math.min(now + 1000, ...deadlines.filter(time => time > now));
+  return { snapshot, delay: connected ? next - now : null };
+}
+
 export function marketLive(data: Snapshot) {
   const q = data.quotes[data.symbol];
-  const now = Date.now() / 1000;
-  const last = data.history.bars.at(-1);
+  const now = Date.now();
   return data.source === 'MT5' && data.transport === 'FILE_COMMON' &&
     data.state === 'connected' && q?.session === 'open' && q.state === 'fresh' &&
-    Math.abs(now - data.as_of) <= 12 && now - (data.exported_at ?? 0) <= 12 &&
-    now - q.utc_ms / 1000 <= 30 && data.history.state === 'available' &&
-    now - (data.history.exported_at ?? 0) <= 60 && !!last &&
-    now - last.time < periods[data.timeframe] * 2 + 30;
+    Math.abs(now - data.as_of * 1000) <= 12000 && now < exportExpiry(data) &&
+    now < quoteExpiry(q) && data.history.state === 'available' && now < historyExpiry(data);
 }
 
 type Projection = { revision: string; transport: string; as_of: number; freshness: FreshnessInfo };

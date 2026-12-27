@@ -34,26 +34,16 @@ Open `/#mt5` directly in either mode. Select a pair and timeframe. **Chart** ret
 
 Both projections require an open broker quote session, fresh tick and current history. Closed, unknown, stale or missing data leaves only the labeled chart or waiting state. The weekly schedule alone cannot confirm trading or holiday hours. A weekend check cannot establish a live feed.
 
-## Remote reader over authenticated HTTPS
+## Browser-only remote reader plan (ngrok Free, no VPN)
 
-The reader itself binds only to loopback and supplies no internet transport. The browser must reach the reader privately. This example uses [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve). It requires a **separate Tailscale account/tailnet**, both devices enrolled and authenticated, tailnet HTTPS enabled, and an access policy allowing only the intended viewer to reach the reader machine on TCP 443. Serve supplies a tailnet DNS name, so this option needs **no user-owned domain**. Use only an already approved setup with the HTTPS listener free and no public Funnel. Stop if prerequisites are missing or setup prompts for account or policy changes. Do not expose a public tunnel, Vite or port 8000.
+**Onboarding pending.** Kenz has been asked to create a free ngrok account. The assigned domain, edge controls and end-to-end authentication are unverified. Keep the reader on loopback. **Do not start a tunnel until both secure edge access and application authentication have been validated.** The browser compatibility changes alone do not authorize exposure.
 
-1. Complete the parent-operated terminal setup through step 4. Use a trusted deployment of this frontend. Leave `VITE_API_BASE` unset for this flow. Stop the local reader first. In the activated environment, substitute the exact lowercase Vercel origin below, without a path or trailing slash.
+1. Complete the parent-operated checks above. Verify the exact trusted deployment origin independently and keep `VITE_API_BASE` unset. For offline validation only, the existing `mt5_bridge/arch.sh remote-reader https://your-app.vercel.app` mode takes one exact lowercase Vercel origin, without a path or trailing slash. Substitute the verified origin. It binds only to `127.0.0.1:8767`. Stop any local reader first.
+2. Before exposure, verify an edge policy that denies unauthorized viewers, allows the required preflight and protects GETs without cookie challenges or redirects. Confirm it preserves Origin and the reader Authorization header. Disable request capture, replay and sensitive logging. Validate missing, wrong and expired reader tokens against loopback. Origin, CORS and the warning header do not authenticate anyone. If the edge cannot enforce access independently while preserving this flow, stay local.
+3. Only after approval and validation, the intended path is the trusted Vercel `/#mt5` page directly to the account's verified HTTPS development domain, forwarding only the [scoped reader routes](../docs/MT5_BRIDGE_CONTRACT.md#arch-file_common-transport) to loopback. Never expose Vite, port 8000, MT5 or the private app. Check the exact assigned hostname in the account before entering the eight-hour reader token in **Connect read-only**. Keep it in page memory only, out of URLs, logs, build settings and the standard Connections form. Never enter an ngrok agent credential or broker secret here.
+4. For a single label under `ngrok-free.app` or `ngrok-free.dev`, the browser sends `ngrok-skip-browser-warning: 1` with the bearer GET. Remote preflight allows only GET, Authorization and that header for the configured Vercel origin, with a 600-second maximum cache age. Each GET still requires a valid bearer. Verify source, alias, session, timestamps and disconnection as above. Disconnect after use, stop any approved forwarding and stop the reader to invalidate the token.
 
-   ```sh
-   mt5_bridge/arch.sh remote-reader https://your-app.vercel.app
-   ```
-
-2. In another terminal on the same machine, run the foreground proxy.
-
-   ```sh
-   tailscale serve 8767
-   ```
-
-   Verify that the CLI reports availability **within your tailnet** and maps the HTTPS root only to `http://127.0.0.1:8767`. Never use Funnel. The proxy must preserve Origin, Authorization and OPTIONS. Cookie sign-in redirects are incompatible with this reader.
-
-3. On the authenticated viewing device open `https://your-app.vercel.app/#mt5`. Check the exact trusted page origin. Enter the HTTPS origin printed by Serve and the reader's new eight-hour session token via **Connect read-only**. Keep the token out of URLs, build settings, logs and the standard Connections form. Only approve browser network access for the verified page and reader. A different deployment origin requires a reader restart and new token.
-4. Confirm the source, alias, timestamps and session as in step 6. Verify only the [scoped routes](../docs/MT5_BRIDGE_CONTRACT.md#arch-file_common-transport) are used for reader requests. Disconnect, stop Serve with Ctrl+C, then stop the reader with Ctrl+C to invalidate its token.
+[ngrok Free limits and browser warning](https://ngrok.com/docs/pricing-limits/free-plan-limits) include **20,000 HTTP requests and 1 GB outbound per month**. A visible remote tab polls every 10 seconds (about 360 market GETs per hour, under 56 hours per month before preflights, analysis, backtests, reconnects and other traffic). Transfer can run out sooner. Use one tab, monitor both quotas and disconnect when finished. Local polling remains every two seconds. Hidden tabs clear live data and pause until visible. A rejected session requires reconnection.
 
 ## Isolation and optional private analysis
 
