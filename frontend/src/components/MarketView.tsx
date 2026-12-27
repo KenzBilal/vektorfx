@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CandlestickChart,
@@ -322,28 +322,40 @@ function ReaderAnalysis({
   onOpenChart: () => void;
   onReconnect: () => void;
 }) {
-  const [input, setInput] = useState(data);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
   const [error, setError] = useState('');
   const { balance, risk } = sizing;
   const quote = data.quotes[data.symbol]!;
+  const revision = data.history.revision;
+  const latestDataRef = useRef(data);
+  useEffect(() => {
+    latestDataRef.current = data;
+  }, [data]);
 
   useEffect(() => {
     let stopped = false;
+    const target = latestDataRef.current;
     const timer = window.setTimeout(() => {
-      readAnalysis(session, input)
+      readAnalysis(session, target)
         .then((result) => {
-          if (!stopped) setAnalysis(result);
+          if (!stopped) {
+            setAnalysis(result);
+            setError('');
+          }
         })
         .catch(() => {
-          if (!stopped) setError('MT5 analysis unavailable. Check the reader and retry.');
+          if (!stopped) {
+            setAnalysis(null);
+            setError('MT5 analysis unavailable. Check the reader and retry.');
+          }
         });
     }, 0);
     return () => {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [session, input]);
+  }, [session, revision, refreshTick]);
 
   const spreadPips = analysis ? (quote.ask - quote.bid) / analysis.pip_size : undefined;
   const status = deriveMarketStatus({
@@ -376,7 +388,7 @@ function ReaderAnalysis({
         onRefresh={() => {
           setError('');
           setAnalysis(null);
-          setInput({ ...data });
+          setRefreshTick((t) => t + 1);
         }}
         onOpenCharts={onOpenChart}
         onOpenConnections={onReconnect}
@@ -405,7 +417,7 @@ function ReaderAnalysis({
       onRefresh={() => {
         setError('');
         setAnalysis(null);
-        setInput({ ...data });
+        setRefreshTick((t) => t + 1);
       }}
       onOpenConnections={onReconnect}
       onNotify={() => {}}
@@ -530,7 +542,7 @@ function ConnectedMarket({
         />
       ) : ready && data && (view === 'Decision' || view === 'Analysis') ? (
         <ReaderAnalysis
-          key={data.history.revision}
+          key={`${symbol}:${frame}`}
           mode={view}
           data={data}
           session={reader}
