@@ -5,7 +5,6 @@ import pandas as pd
 
 from app.predictor import (
     MIN_BACKTEST_BARS,
-    MIN_ML_SAMPLES,
     analyze_symbol,
     run_walk_forward_backtest,
 )
@@ -34,7 +33,6 @@ def _synth_bars(n: int, start_price: float = 1.1000, vol: float = 0.0012, drift:
 
 def test_short_history_reports_ml_unavailable_without_fake_metrics() -> None:
     df = _synth_bars(90, seed=11)
-    assert len(df) < MIN_ML_SAMPLES
     res = analyze_symbol("EURUSD", "H1", df, source="CSV")
     model = res["prediction"]["model"]
     assert model["ready"] is False
@@ -64,21 +62,26 @@ def test_flat_series_is_neutral_with_no_trade_plan() -> None:
     assert res["prediction"]["model"]["ready"] is False
 
 
-def test_trained_ml_reports_purged_split_baseline_and_brier() -> None:
-    df = _synth_bars(340, drift=0.0, vol=0.0018, seed=99)
-    res = analyze_symbol("EURUSD", "H1", df, source="CSV")
-    model = res["prediction"]["model"]
-    if model["ready"]:
-        assert model["purge_gap_bars"] == 5
-        assert model["baseline_accuracy"] is not None
-        assert model["brier_score"] is not None
-        assert 0.0 <= model["oos_accuracy"] <= 100.0
-        probs = res["prediction"]["probabilities"]
-        assert probs is not None
-        assert abs((probs["up"] + probs["flat"] + probs["down"]) - 100.0) < 0.5
-    else:
-        assert model["oos_accuracy"] is None
-        assert res["prediction"]["probabilities"] is None
+def test_requests_never_train_or_claim_a_model(monkeypatch):
+    from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("request attempted to train")
+
+    for cls in (RandomForestClassifier, GradientBoostingClassifier):
+        monkeypatch.setattr(cls, "fit", forbidden)
+    df = _synth_bars(340, drift=0.0005, vol=0.0018, seed=99)
+    for source in ("CSV", "MT5", "DEMO", "MARKET"):
+        result = analyze_symbol("EURUSD", "H1", df, source)
+        prediction = result["prediction"]
+        model = prediction["model"]
+        assert not model["ready"] and model["status"] == "UNAVAILABLE"
+        assert model["oos_accuracy"] is model["brier_score"] is prediction["probabilities"] is None
+        assert prediction["side"] is result["trade_plan"] is None and prediction["bias"] == "NEUTRAL"
+        assert not result["forecast_path"] and model["reason"]
+        backtest = run_walk_forward_backtest("EURUSD", "H1", df, source)
+        assert backtest["metrics"]["ml_oos_accuracy"] is None
+        assert all(not fold["ml_used"] for fold in backtest["folds"])
 
 
 def test_walk_forward_backtest_short_history_and_synthetic_flag() -> None:
@@ -100,47 +103,20 @@ def test_walk_forward_backtest_short_history_and_synthetic_flag() -> None:
         assert t["cost_r"] is not None and t["cost_r"] > 0
 
 
-def test_calibration_purges_both_windows_and_fits_scaler_on_prefix():
-    from app.predictor import _calibration_window, _fit_ensemble
-
-    y = np.arange(300) % 3
-    x = np.arange(600).reshape(300, 2)
-    train, cal = _calibration_window(y, 9)
-    assert train[-1] + 9 < cal[0] and cal[-1] == len(y) - 1
-    scaler, rf, gb, calibrated = _fit_ensemble(x, y, calibrate=True, horizon=9)
-    assert calibrated and len(rf.calibrated_classifiers_) == len(gb.calibrated_classifiers_) == 1
-    np.testing.assert_array_equal(scaler.mean_, x[train].mean(axis=0))
-    for part in (train, cal):
-        missing = y.copy()
-        missing[part] %= 2
-        assert _calibration_window(missing, 9) is None
-    assert _calibration_window(y[:149], 5) is None
+def test_chart_corrections_and_horizons_never_reuse_a_model():
+    for seed, horizon in ((42, 5), (91, 5), (91, 6)):
+        bars = _synth_bars(260, seed=seed)
+        result = analyze_symbol("EURUSD", "H1", bars, "CSV", horizon=horizon)
+        assert result["price"] == round(bars.close.iloc[-1], 5)
+        assert result["prediction"]["horizon_bars"] == horizon
+        assert not result["prediction"]["model"]["ready"] and not result["forecast_path"]
 
 
-def test_csv_cache_includes_values_horizon_and_unavailable():
-    from app.analysis import compute_indicators
-    from app.predictor import _train_or_get_model
-
-    def get(df, horizon=5):
-        return _train_or_get_model("EURUSD", "H1", "CSV", compute_indicators(df, "EURUSD"), horizon)
-
-    bars = _synth_bars(260)
-    model = get(bars)
-    assert model["model_ready"] and not model["calibrated"]
-    assert get(bars) is model
-    corrected = _synth_bars(260, seed=91)
-    assert get(corrected) is not model
-    flat = bars.assign(open=1., high=1., low=1., close=1.)
-    unavailable = get(flat)
-    assert not unavailable["model_ready"] and get(flat) is unavailable
-    assert get(flat, 6) is not unavailable
-    assert get(bars)["model_ready"]
-
-
-def test_three_digit_plan_and_non_overlapping_folds():
+def test_three_digit_price_and_non_overlapping_folds():
     bars = _synth_bars(260, start_price=2100.003, vol=0.3, drift=0.2).round(3)
     result = analyze_symbol("XAUUSD", "H1", bars, "MT5", digits=3)
-    assert result["trade_plan"]["entry"] == result["price"] == bars.close.iloc[-1]
+    assert result["trade_plan"] is None
+    assert result["price"] == bars.close.iloc[-1]
     assert result["price"] != round(result["price"], 2)
     test = run_walk_forward_backtest("XAUUSD", "H1", bars, "MT5", digits=3, min_confidence=45)
     trades = test["trades"][::-1]

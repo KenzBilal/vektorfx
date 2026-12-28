@@ -41,12 +41,12 @@ def usable(snapshot, minimum):
     now = time.time()
     return (
         snapshot["source"] == "MT5" and snapshot["transport"] == "FILE_COMMON"
-        and 0 <= now - snapshot["as_of"] <= 6 and now - snapshot["exported_at"] <= 12
+        and 0 <= now - snapshot["as_of"] <= 6 and 0 <= now - snapshot["exported_at"] <= 12
         and quote is not None and quote["state"] == "fresh" and quote["session"] == "open"
-        and now - quote["utc_ms"] / 1000 <= min(STALE_QUOTE_SEC, 30)
-        and history["state"] == "available" and now - history["exported_at"] <= 60
+        and 0 <= now - quote["utc_ms"] / 1000 <= min(STALE_QUOTE_SEC, 30)
+        and history["state"] == "available" and 0 <= now - history["exported_at"] <= 60
         and minimum <= len(history["bars"]) <= 260
-        and now - history["bars"][-1]["time"] < 2 * PERIOD[snapshot["timeframe"]] + 30
+        and PERIOD[snapshot["timeframe"]] <= now - history["bars"][-1]["time"] < 2 * PERIOD[snapshot["timeframe"]] + 30
     )
 
 
@@ -143,7 +143,7 @@ def create_app(root: Path, origin: str, token: str | None = None, *, headless: b
         finally:
             workers.release()
 
-        # Fitting can outlast a refresh, session, disconnect or bar rollover.
+        # Analysis can outlast a refresh, session, disconnect or bar rollover.
         current = app.state.reader.snapshots.get(key)
         if expired():
             return Response(status_code=401)

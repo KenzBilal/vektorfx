@@ -78,8 +78,8 @@ The [isolated reader](../mt5_bridge/ARCH.md) accepts only these GET paths and co
 | Path | Output |
 |---|---|
 | `/v1/market/{symbol}/{frame}` | Validated snapshot with quote/session and history states. The opaque history revision changes on a new generation or corrected candles. |
-| `/v1/analyze/{symbol}/{frame}` | Existing predictor, including the chart at broker precision, conditional forecast and setup. Requires at least 80 bars. |
-| `/v1/backtest/{symbol}/{frame}/{rr}/{confidence}` | Existing walk-forward simulation on at least 200 bars. Target R:R is 1–5 with up to two decimals and minimum confluence is an integer from 45 to 90. |
+| `/v1/analyze/{symbol}/{frame}` | Chart at broker precision and indicator context. ML is unavailable and decisions abstain. Requires at least 80 bars. |
+| `/v1/backtest/{symbol}/{frame}/{rr}/{confidence}` | Rule-only simulation on at least 200 bars. Target R:R is 1–5 with up to two decimals and minimum confluence is an integer from 45 to 90. |
 
 Both computations use only the current export (maximum 260 bars), recheck freshness and revision before returning, and return 503 for unavailable inputs, including closed or unknown sessions. Results carry the history revision, snapshot time, transport and hub freshness. No private API routes, CSV selection, account inputs or WebSockets are mounted.
 

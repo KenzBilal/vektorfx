@@ -8,7 +8,7 @@ No live order execution exists anywhere in the backend, frontend, or MT5 bridge.
 ## Key Guarantees
 
 - **Strict Data Mode Separation:** `MT5` (live broker bridge), `MARKET` (delayed third-party proxy — `GC=F` gold futures is explicitly flagged as *not* spot `XAUUSD`), `CSV` (validated MT5/OHLCV imports persisted in SQLite), and `DEMO` (explicitly labeled synthetic simulation). Live modes never silently fall back to synthetic `DEMO`.
-- **Prediction & Backtesting Integrity:** Indicator confluence is separated from trained ML probabilities. When history is short, flat, or single-class, ML reports `UNAVAILABLE` with no invented accuracy or probabilities. Walk-forward backtests use purged chronological splits, next-bar `open` entries, full round-trip spread/slippage/commission, gap-aware fills, and conservative SL-before-TP tie-breaking.
+- **Prediction and backtesting** keep chart indicators and rule simulations separate from [offline paper research](./docs/RESEARCH.md). The backend abstains from trade plans and reports ML as unavailable. Chart requests never fit models.
 - **Broker-Accurate Risk Sizing:** Floors down to `volume_step`, accounts for contract/tick size, FX conversion, spread, slippage, and commission, refuses trades when `volume_min` exceeds risk budget, and never generates a trade plan on `NEUTRAL` signals.
 - **Fail-Closed Security:** Non-loopback backend requests require `VEKTORFX_READ_TOKEN`, `VEKTORFX_ADMIN_TOKEN`, or `VEKTORFX_BRIDGE_KEY`. Secrets are masked in `GET /api/settings`, webhooks are SSRF-guarded to HTTPS allowlisted hosts, and CORS requires explicit origins.
 

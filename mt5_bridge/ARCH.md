@@ -30,7 +30,7 @@ Use `(cd frontend && npm ci)` if the locked frontend dependencies are absent.
 
 ## Reader analysis
 
-Open `/#mt5` directly in either mode. Select a pair and timeframe. **Chart** retains the broker detail, offset and original closed OHLC. **Analysis** uses the existing Python predictor on the current verified export (80–260 bars). **Model band** appears in chart layers only when the existing model is ready, which needs at least 250 bars and sufficient class variation. A neutral result has no plan. Sizing uses the current bid/ask spread, existing instrument assumptions and editable simulation inputs (initially USD 10,000 and 1%). These inputs stay in memory. Verify contract assumptions separately. **Backtest → Run test** uses the existing walk-forward simulator and its cost assumptions on 200–260 bars. Rerun after a new export revision. No CSV, journal, alert or account access is needed.
+Open `/#mt5` directly in either mode. The chart preserves original verified OHLC. Analysis uses 80–260 fresh closed bars for indicator context. The backend abstains from plans and returns no model band or ML estimates. **Backtest → Run test** uses a separate rule simulation on 200–260 bars. Rerun it after a revision. [Historical paper research](../docs/RESEARCH.md) uses a separate script, folder and database and never extends the verified chart window.
 
 Both projections require an open broker quote session, fresh tick and current history. Closed, unknown, stale or missing data leaves only the labeled chart or waiting state. The weekly schedule alone cannot confirm trading or holiday hours. A weekend check cannot establish a live feed.
 

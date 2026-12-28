@@ -16,7 +16,7 @@ VektorFX is a **read-only, simulation-only** market analysis platform covering f
 | - market_data.py: Strict mode separation (MT5/MARKET/CSV/DEMO), validation, dedup   |
 | - database.py: SQLite (WAL) for signals, alerts, workspace settings, market_bars    |
 | - analysis.py: Indicators (RSI edge-safe, zero-ATR safe), SMC, UTC-aligned corr     |
-| - predictor.py: Purged chronological ML + calibrated probs, rolling walk-forward    |
+| - predictor.py: Chart indicators and rule simulation only, no model fitting         |
 | - risk.py: Broker contract/tick/volume floor-to-step + costs + FX conversion        |
 +-------------------------------------------------------------------------------------+
         | (Read-only Bearer token / WS first-frame bearer, restricted CORS)
@@ -36,8 +36,6 @@ VektorFX is a **read-only, simulation-only** market analysis platform covering f
 
 ## Prediction & Backtesting Integrity
 
-- Confluence score (rules-based) is separated from trained ML probabilities.
-- ML requires at least `220` bars, non-flat prices, sufficient class support, and a purged chronological split (`purge_gap_bars = horizon`).
-- When conditions fail, `model.ready = false`, `status = "UNAVAILABLE"`, `oos_accuracy = null`, `probabilities = null`, `feature_importance = []`, and `forecast_path = []`.
-- Neutral signals always return `trade_plan = null`.
-- Walk-forward backtesting uses the shared `compute_signal_decision` rule set, next-bar `open` entry, round-trip spread + slippage + commission, gap-aware fills, and conservative SL-before-TP tie-breaking.
+- The backend keeps indicator strength separate from an executable decision. Requests return `NEUTRAL`, null side and trade plan, `model.ready = false`, `status = "UNAVAILABLE"`, null scores for ML, and empty importance and forecast arrays.
+- The chart backtest is a rule simulation using an EMA structure proxy, next-open fills, five-bar expiry, configurable targets and assumed costs. It cannot qualify a model.
+- [Offline research](RESEARCH.md) runs in a separate process and database. It validates individual broker-native series, trains and calibrates on purged chronological windows, and reserves a single-use final evaluation. No HTTP route can import history, train, load an artifact or enable a signal.

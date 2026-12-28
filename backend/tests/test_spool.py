@@ -327,6 +327,26 @@ class SpoolTests(unittest.TestCase):
             self.quotes(state="disconnected", pairs={})
             unavailable()
 
+    def test_projection_rejects_future_capture_and_unclosed_input(self):
+        from copy import deepcopy
+        from app.readonly import usable
+
+        self.quotes()
+        self.series()
+        data = self.read()
+        assert usable(data, 80)
+        for key in ("exported_at", "history", "quotes", "bar"):
+            changed = deepcopy(data)
+            if key == "history":
+                changed[key]["exported_at"] = NOW+1
+            elif key == "quotes":
+                changed[key]["XAUUSD"]["utc_ms"] = NOW*1000+1
+            elif key == "bar":
+                changed["history"]["bars"][-1]["time"] = NOW-3599
+            else:
+                changed[key] = NOW+1
+            assert not usable(changed, 80)
+
     def test_current_window_and_real_predictor_contract(self):
         self.quotes(account="private-field")
         self.series(webhook="private-field")
@@ -343,11 +363,12 @@ class SpoolTests(unittest.TestCase):
                 assert body["freshness"]["last_closed_candle_at"] == NOW - 3600
                 assert body["freshness"]["broker_symbol"] == "GOLD#" and body["freshness"]["is_live"]
                 if path == ANALYZE:
-                    assert body["prediction"]["model"]["ready"] and body["forecast_path"]
-                    assert body["digits"] == 3 and "trade_plan" in body
+                    assert not body["prediction"]["model"]["ready"] and not body["forecast_path"]
+                    assert body["digits"] == 3 and body["trade_plan"] is None
+                    assert body["prediction"]["side"] is body["prediction"]["probabilities"] is None
+                    assert body["prediction"]["bias"] == "NEUTRAL"
                     assert not body["prediction"]["model"]["calibrated"]
-                    assert any("Uncalibrated" in line for line in body["prediction"]["thesis"])
-                    assert body["forecast_path"][0]["mid"] == round(body["price"], 3)
+                    assert any("No trade" in line for line in body["prediction"]["thesis"])
                     for bar, raw in zip(body["bars"], snapshot["history"]["bars"], strict=True):
                         assert raw.items() <= bar.items()
                 else:
