@@ -16,6 +16,8 @@ import {
   connection,
   LOCAL_ORIGIN,
   LOCAL_READER,
+  PRIVATE_DASHBOARD,
+  PUBLIC_DASHBOARD,
   marketLive,
   readAnalysis,
   readBacktest,
@@ -58,6 +60,26 @@ export function MarketConnect({
           Disconnect
         </button>
       </div>
+    );
+  }
+
+  if (location.origin === PUBLIC_DASHBOARD) {
+    return (
+      <section className="panel p-5 sm:p-6 max-w-lg mx-auto my-6 sm:my-12 space-y-4">
+        <div className="space-y-1.5">
+          <StatusBadge label="Private read-only MT5" tone="neutral" dot />
+          <h2 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)] pt-1">
+            Open the live dashboard
+          </h2>
+          <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">
+            Sign in with your approved Google account to access live broker prices and analysis. No manual session token is needed.
+          </p>
+        </div>
+        <a href={PRIVATE_DASHBOARD} className="btn-primary w-full min-h-[44px] justify-center">Continue with Google</a>
+        <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+          Opens the secure private VektorFX dashboard. The laptop and its internet connection must be online.
+        </p>
+      </section>
     );
   }
 

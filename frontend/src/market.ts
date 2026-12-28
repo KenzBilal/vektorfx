@@ -1,6 +1,9 @@
 import type { AnalysisResponse, BacktestResponse, Bar, FreshnessInfo, PairSymbol, Timeframe } from './types';
 
 export const LOCAL_ORIGIN = 'http://127.0.0.1:5173';
+// Public navigation only: live data remains protected by Google's sign-in at the private gateway.
+export const PRIVATE_DASHBOARD = 'https://eulogistic-lineate-ty.ngrok-free.dev/';
+export const PUBLIC_DASHBOARD = 'https://vektorfx.vercel.app';
 export const LOCAL_READER = 'http://127.0.0.1:8767';
 export type Connection = { origin: string; token: string; signal?: AbortSignal; onRejected?: () => void };
 const ngrokFree = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ngrok-free\.(?:app|dev)$/;

@@ -486,8 +486,8 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-0.5 sm:gap-2 shrink-0">
-            <a href="#mt5" className="btn-ghost" aria-label="MT5 Reader">
-              MT5<span className="hidden sm:inline">Reader</span> ↗
+            <a href="#mt5" className="btn-secondary min-h-[44px]" aria-label="Open live MT5 dashboard">
+              Live MT5 ↗
             </a>
             {view !== 'DECISION' && (
               <button
